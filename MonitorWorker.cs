@@ -112,6 +112,15 @@ sealed class MonitorWorker
     /// <summary>What to save to disk: the contrast/color the user last chose (preset in read form).</summary>
     public Dictionary<byte, int> PictureWant() { lock (gate) return new(picWant); }
 
+    /// <summary>The contrast/color the user last chose, in a form ApplyPicture takes back. Unlike a snapshot it
+    /// doesn't wait for the monitor to be read again.</summary>
+    public Dictionary<byte, int> PictureChosen()
+    {
+        var d = PictureWant();
+        if (d.Remove(PresetCode, out var read) && ColorPresets?.FirstOrDefault(x => x.Read == read) is { Name: not null } e) d[PresetCode] = e.Write;
+        return d;
+    }
+
     public Dictionary<byte, int>? PictureSnapshot()
     {
         if (!PictureTried) return null;

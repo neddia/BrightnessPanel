@@ -9,6 +9,13 @@ sealed class Preset
     public Dictionary<string, int> Values { get; set; } = new();
     /// <summary>Per monitor: VCP code (hex) to value. Older presets have none and only set brightness.</summary>
     public Dictionary<string, Dictionary<string, int>> Picture { get; set; } = new();
+    /// <summary>One brightness for every monitor, whichever are connected; used instead of Values.</summary>
+    public int? All { get; set; }
+    /// <summary>Windows dark (true) or light (false) mode and accent color; null leaves them alone.</summary>
+    public bool? Dark { get; set; }
+    public string? Accent { get; set; }
+    /// <summary>Only in PresetBack: the taskbar's mode, which can differ from the apps'.</summary>
+    public bool? DarkTaskbar { get; set; }
 }
 
 sealed class GammaBackup
@@ -20,15 +27,17 @@ sealed class GammaBackup
 sealed class Settings
 {
     public List<Preset> Presets { get; set; } = new();
+    /// <summary>The preset that's switched on, if any. It holds until it's switched off.</summary>
+    public string? ActivePreset { get; set; }
+    /// <summary>How the monitors were before it, to put back when it's switched off.</summary>
+    public Preset? PresetBack { get; set; }
     public Dictionary<string, int> LastValues { get; set; } = new();
-    public bool ImportedPowerToys { get; set; }
     public DimMethod Method { get; set; } = DimMethod.Auto;
     public Dictionary<string, int> ContrastBackup { get; set; } = new();
     public Dictionary<string, GammaBackup> Gamma { get; set; } = new();
     public bool PictureOpen { get; set; }
     public Dictionary<string, Dictionary<string, int>> LastPicture { get; set; } = new();
     public bool NightOn { get; set; }
-    public bool NightImported { get; set; }
     public bool NightOpen { get; set; }
     public double? Latitude { get; set; }
     public double? Longitude { get; set; }
@@ -50,6 +59,8 @@ sealed class Settings
     public List<string> Answered { get; set; } = new();
     /// <summary>The "start with Windows?" question was answered.</summary>
     public bool StartAsked { get; set; }
+    /// <summary>The "add to the Start menu?" question was answered.</summary>
+    public bool MenuAsked { get; set; }
     public bool AutoOn { get; set; }
     public bool AutoOpen { get; set; }
     /// <summary>Old setting (sun height for full Day), no longer used.</summary>
@@ -70,11 +81,11 @@ sealed class Settings
     public bool ThemeWallpaper { get; set; } = true;
     public bool ThemePointer { get; set; }
     public string AccentDay { get; set; } = "#0078D4";
-    public string AccentNight { get; set; } = "#E81123";
-    /// <summary>Paint a new day and night wallpaper every day instead of using WallDay/WallNight.</summary>
+    public string AccentNight { get; set; } = "#0078D4";
+    /// <summary>Get a new day and night wallpaper every day instead of using WallDay/WallNight.</summary>
     public bool WallDaily { get; set; } = true;
-    /// <summary>With WallDaily: photos and paintings from online instead of painting them here.</summary>
-    public bool WallOnline { get; set; }
+    /// <summary>With WallDaily: photos and paintings from online instead of ones generated here.</summary>
+    public bool WallOnline { get; set; } = true;
     public int WallReroll { get; set; }
     public string WallRerollDate { get; set; } = "";
     public string WallDay { get; set; } = "";
@@ -94,15 +105,21 @@ sealed class Settings
     public static Settings Load()
     {
         Settings s = new();
+        if (!File.Exists(FilePath))   // something to start from
+            s.Presets.AddRange(new[] { new Preset { Name = "Bright", All = 100, Dark = false, Accent = "#0078D4" }, new Preset { Name = "Dark", All = 20, Dark = true, Accent = "#E81123" } });
         try { if (File.Exists(FilePath)) s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new(); }
-        catch (Exception ex) { Log.Write("settings: " + ex.Message); }
+        catch (Exception ex)
+        {
+            Log.Write("settings: unreadable, starting over (kept as settings.bad.json): " + ex.Message);
+            try { File.Copy(FilePath, Path.Combine(Dir, "settings.bad.json"), true); } catch { }
+        }
         if (s.NightGpu is { } gpu)
         {
             s.NightMonitor = s.LastValues.Keys.Where(k => !gpu.Contains(k)).ToList();
             s.Answered = s.LastPicture.Where(p => p.Value.Count > 0).Select(p => p.Key).ToList();
             s.NightGpu = null; s.StartAsked = true; s.Save();
         }
-        if (!s.ImportedPowerToys) { s.ImportPowerToys(); s.ImportedPowerToys = true; s.Save(); }
+        if (s.ActivePreset != null && s.Presets.All(p => p.Name != s.ActivePreset)) { s.ActivePreset = null; s.PresetBack = null; }
         return s;
     }
 
@@ -121,28 +138,6 @@ sealed class Settings
         catch (Exception ex) { Log.Write("settings: " + ex.Message); }
     }
 
-    /// <summary>One-time, read-only copy of brightness profiles made in PowerToys Power Display.</summary>
-    void ImportPowerToys()
-    {
-        try
-        {
-            var f = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\PowerToys\PowerDisplay\profiles.json");
-            if (!File.Exists(f)) return;
-            using var doc = JsonDocument.Parse(File.ReadAllText(f));
-            foreach (var p in doc.RootElement.GetProperty("profiles").EnumerateArray())
-            {
-                var preset = new Preset { Name = p.GetProperty("name").GetString() ?? "Preset" };
-                foreach (var m in p.GetProperty("monitorSettings").EnumerateArray())
-                {
-                    var id = m.GetProperty("monitorId").GetString()?.Split('#');
-                    if (id is { Length: >= 2 } && m.GetProperty("brightness").ValueKind == JsonValueKind.Number)
-                        preset.Values[id[1]] = m.GetProperty("brightness").GetInt32();
-                }
-                if (preset.Values.Count > 0) Presets.Add(preset);
-            }
-        }
-        catch (Exception ex) { Log.Write("import: " + ex.Message); }
-    }
 }
 
 static class Log

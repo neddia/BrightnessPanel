@@ -6,7 +6,8 @@ namespace Brightness;
 /// sun is up, Evening after dusk, Late from bedtime to wake time. Between Evening and Day it follows the sun
 /// in a smooth S-shaped curve: Evening until 6° below the horizon (end of twilight), Day once the sun is a set
 /// part of the way to today's highest point, so Day is always reached. Late eases in and out over 30 minutes
-/// and only ever dims. Changing brightness by hand pauses it until the next sunrise or sunset.</summary>
+/// and only ever dims. Changing brightness by hand pauses it until the next sunrise or sunset; a preset
+/// pauses it for as long as the preset is on.</summary>
 sealed class AutoBrightness
 {
     public const double Dusk = -6;
@@ -24,7 +25,7 @@ sealed class AutoBrightness
     }
 
     Settings S => app.Settings;
-    public bool Paused => PausedUntil is { } t && DateTime.Now < t;
+    public bool Paused => S.ActivePreset != null || PausedUntil is { } t && DateTime.Now < t;
 
     public sealed record SunDay(DateTime Rise, DateTime Noon, DateTime Set, double Peak);
     readonly Dictionary<DateTime, SunDay?> suns = new();
@@ -90,7 +91,7 @@ sealed class AutoBrightness
 
     public void Update(bool force = false)
     {
-        if (PausedUntil != null && !Paused) PausedUntil = null;   // pause ran out: follow the sun again
+        if (PausedUntil <= DateTime.Now) PausedUntil = null;   // pause ran out: follow the sun again
         if (!S.AutoOn || Paused || S.Latitude == null) return;
         var now = DateTime.Now;
         Applying = true;

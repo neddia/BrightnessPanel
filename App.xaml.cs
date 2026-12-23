@@ -32,6 +32,7 @@ public partial class App : Application
         var quit = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Brightness.Quit");
         if (e.Args.Contains("--quit")) { quit.Set(); Shutdown(); return; }
         if (e.Args.Length >= 5 && e.Args[0] == "--online-samples") { WallpaperMaker.OnlineSamples(e.Args[1], int.Parse(e.Args[2]), int.Parse(e.Args[3]), int.Parse(e.Args[4])); Shutdown(); return; }
+        if (e.Args.Length >= 5 && e.Args[0] == "--scenes") { WallpaperMaker.Samples(e.Args[1], int.Parse(e.Args[2]), int.Parse(e.Args[3]), e.Args.Skip(4)); Shutdown(); return; }
         if (e.Args.Length >= 5 && e.Args[0] == "--samples") { WallpaperMaker.Samples(e.Args[1], int.Parse(e.Args[2]), int.Parse(e.Args[3]), int.Parse(e.Args[4])); Shutdown(); return; }
         string? shot = e.Args.Length >= 2 && e.Args[0] == "--screenshot" ? e.Args[1] : null;
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Brightness.Show");
@@ -145,12 +146,19 @@ public partial class App : Application
             else MakeStartupLink();
         };
         menu.Items.Add(startup);
+        var inMenu = new WF.ToolStripMenuItem("Show in Start menu") { Checked = InStartMenu() };
+        inMenu.Click += (_, _) =>
+        {
+            if (InStartMenu()) File.Delete(MenuLink);
+            else MakeMenuLink();
+        };
+        menu.Items.Add(inMenu);
         menu.Items.Add("Open log folder", null, (_, _) => System.Diagnostics.Process.Start("explorer.exe", Settings.Dir));
         if (About.ProjectUrl != "") menu.Items.Add("Website and updates", null, (_, _) => About.Open(About.ProjectUrl));
         if (About.SupportUrl != "") menu.Items.Add("Support this app", null, (_, _) => About.Open(About.SupportUrl));
         menu.Items.Add(new WF.ToolStripSeparator());
         menu.Items.Add("Quit", null, (_, _) => { tray!.Visible = false; Shutdown(); });
-        menu.Opening += (_, _) => startup.Checked = StartsWithWindows();
+        menu.Opening += (_, _) => { startup.Checked = StartsWithWindows(); inMenu.Checked = InStartMenu(); };
 
         tray = new WF.NotifyIcon { Text = About.Name, ContextMenuStrip = menu };
         UpdateTrayIcon();
@@ -170,33 +178,46 @@ public partial class App : Application
     internal static readonly bool FakeNewPc = Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_NO_LOCATION") == "1";   // for testing
     internal static bool StartsWithWindows() => File.Exists(StartupLink);
 
-    internal static void MakeStartupLink()
+    internal static void MakeStartupLink() => MakeLink(StartupLink, "--background");
+
+    // A single-file app has no installer, so Windows search only finds it once it has a Start menu shortcut.
+    static string MenuLink => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), About.Name + ".lnk");
+    internal static bool InStartMenu() => File.Exists(MenuLink);
+    internal static void MakeMenuLink() => MakeLink(MenuLink, "");
+
+    static void MakeLink(string path, string args)
     {
         try
         {
             dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
-            dynamic link = shell.CreateShortcut(StartupLink);
+            dynamic link = shell.CreateShortcut(path);
             link.TargetPath = Environment.ProcessPath;
-            link.Arguments = "--background";
+            link.Arguments = args;
             link.WorkingDirectory = Path.GetDirectoryName(Environment.ProcessPath);
             link.Description = About.Name;
             link.Save();
         }
-        catch (Exception ex) { Log.Write("startup shortcut: " + ex.Message); }
+        catch (Exception ex) { Log.Write("shortcut: " + ex.Message); }
+    }
+
+    /// <summary>The app was moved or renamed: point a shortcut at where it is now.</summary>
+    static void RepairLink(string path, string args)
+    {
+        if (!File.Exists(path)) return;
+        try
+        {
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+            string target = shell.CreateShortcut(path).TargetPath;
+            if (!File.Exists(target)) { MakeLink(path, args); Log.Write("shortcut updated: " + Path.GetFileName(path)); }
+        }
+        catch (Exception ex) { Log.Write("shortcut: " + ex.Message); }
     }
 
     /// <summary>Moves an old Run-key entry over to the shortcut.</summary>
     static void MigrateStartup()
     {
-        // The app was moved or renamed: point the startup shortcut at where it is now.
-        if (StartsWithWindows())
-            try
-            {
-                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
-                string target = shell.CreateShortcut(StartupLink).TargetPath;
-                if (!File.Exists(target)) { MakeStartupLink(); Log.Write("startup: shortcut updated"); }
-            }
-            catch (Exception ex) { Log.Write("startup shortcut: " + ex.Message); }
+        RepairLink(StartupLink, "--background");
+        RepairLink(MenuLink, "");
         using var k = Registry.CurrentUser.OpenSubKey(RunKey, true);
         if (k?.GetValue("Brightness") == null) return;
         k.DeleteValue("Brightness", false);

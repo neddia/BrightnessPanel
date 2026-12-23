@@ -9,7 +9,7 @@ static class About
     /// sites as the contact for this app (Wikimedia asks every app for one). It says nothing about the user.</summary>
     public const string ProjectUrl = "https://github.com/neddia/BrightnessPanel";
     /// <summary>Where people can donate, e.g. https://github.com/sponsors/NAME or https://ko-fi.com/NAME.</summary>
-    public const string SupportUrl = "";
+    public const string SupportUrl = "https://ko-fi.com/neddia";
 
     public static string Version => typeof(About).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
     public static string UserAgent => $"BrightnessPanel/{Version} ({(ProjectUrl != "" ? ProjectUrl + "; " : "")}desktop app; daily wallpaper)";

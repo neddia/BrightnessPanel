@@ -1,40 +1,72 @@
 # Brightness Panel
 
-**Brightness, night color and dark mode for every monitor, in one place. Windows should have come with this.**
+**Brightness, night color and dark mode for all your monitors, in one small panel by the clock.**
 
-I was using one app to dim my screens, another for night color, a third to switch dark mode, and the buttons on the monitors for everything else. This does all of it from one small panel by the clock. It's free.
+I was using one app to dim my screens, another for night color, a third for dark mode, and the buttons on my monitors for everything else. This does all of it. It's free.
 
 ![Brightness Panel](docs/panel.png)
 
+## Real monitor brightness
+
+Many dimming apps only darken the picture. Brightness Panel turns down the monitor's own backlight, the same as pressing its buttons, so blacks stay deep and the screen gives off less light.
+
+If you want it darker than the monitor can go, keep sliding left. Below 0 it lowers contrast first, then adds a dark overlay.
+
 ## What it does
 
-- **Brightness for each monitor**, or all together. It sets the monitor's own backlight, and laptop screens go through Windows.
-- **Darker than the monitor allows.** Below 0 it lowers contrast, then adds a dark overlay. You can also pick just one way.
-- **Night color** after sunset, through the graphics card or the monitor's own red, green and blue.
-- **Auto brightness** that follows the sun.
-- **Day/night theme**: light and dark mode, accent color, wallpaper and mouse pointer.
-- **Contrast, color and presets** for monitors that support them.
+- **Brightness:** each monitor on its own, or all of them together.
+- **Auto brightness:** bright by day, dimmer in the evening, following the sun where you live.
+- **Night color:** warmer colors after sunset.
+- **Day/night theme:** switches light and dark mode, and your accent color, wallpaper and mouse pointer if you like.
+- **Presets:** one click to switch on, another to go back to how things were.
+- **Contrast and color:** the monitor's own settings, without its menu.
 
-If a monitor can't be controlled, the app darkens the picture instead and says so next to its name.
+## A new wallpaper every day
+
+![Generated wallpapers: four places by day, and the same places at night below](docs/wallpapers.jpg)
+
+With the day/night theme on, you get a new pair of wallpapers every day, sized for each monitor. They start out as photos and paintings from online. You can also use two pictures of your own.
+
+Or choose **Generated**, and the app paints them on your PC. Each day is a new place, light and blue by day, and the same place in the dark with no blue at night. There are 12 kinds of scene, with the real moon phase and season, and something to spot in most of them. Some are rare, and a few dates have a surprise.
 
 ## Install
 
-1. Download `BrightnessPanel.exe` from the [Releases page](https://github.com/neddia/BrightnessPanel/releases). Nothing else is needed.
-2. Put it where you want to keep it, then open it.
-3. Type your ZIP code. Outside the US, choose **Not in the US?** to use Windows location.
+1. Download `BrightnessPanel.exe` from the [Releases page](https://github.com/neddia/BrightnessPanel/releases).
+2. Move it somewhere you'll keep it, then open it. There's no installer.
+3. Enter your ZIP code so it knows when the sun sets. Outside the US, choose **Not in the US?** to use Windows location.
 
-Windows may warn that it doesn't know the app, because it isn't signed yet.
+It's made for 64-bit Windows 10 and 11, and has mostly been tested on Windows 11.
 
-It's made for 64-bit Windows 10 and 11, and has mostly been tested on Windows 11. For an external monitor, turn on **DDC/CI** in the monitor's own menu.
+### If Windows shows a warning
 
-To remove it, turn off **Start with Windows** in the tray menu, choose **Quit**, then delete the file. Settings are in `%LOCALAPPDATA%\Brightness` and wallpapers in `Pictures\Daily wallpapers`.
+The app isn't signed yet, so Windows may say **Windows protected your PC**. Click **More info**, then **Run anyway**.
+
+To check that your download is the real file first, open PowerShell in its folder and run:
+
+```powershell
+Get-FileHash .\BrightnessPanel.exe
+```
+
+The result should match the SHA-256 checksum on the Releases page. If it doesn't, delete the file and download it again.
+
+### If a monitor doesn't respond
+
+Turn on **DDC/CI** in the monitor's own menu. Some screens, such as most TVs, don't support it. For those, the app darkens the picture instead and says **Overlay only** next to the name.
+
+### If you use f.lux or Windows Night light
+
+Turn it off before you turn on night color here, so your screens aren't tinted twice.
+
+### Remove it
+
+Right-click the icon by the clock, turn off **Start with Windows** and **Show in Start menu**, and choose **Quit**. Then delete the file. Settings are in `%LOCALAPPDATA%\Brightness`, and wallpapers are in `Pictures\Daily wallpapers`.
 
 ## Privacy
 
-- No account, ads or tracking.
+- There are no accounts, ads or tracking.
 - Your ZIP code stays on your PC. It's looked up in a list inside the app.
 - **Use this PC's location** asks Windows, which may look it up online through Microsoft.
-- Wallpapers are painted on your PC unless you choose **Photos & art**. Then they're downloaded from Wikimedia Commons and the Cleveland Museum of Art, which see your IP address as any website would.
+- With the day/night theme on, wallpapers are downloaded from Wikimedia Commons and the Cleveland Museum of Art, which see your IP address as any website would. Choose **Generated** to make them on your PC instead, or **My pictures** to use your own.
 
 ## Build it yourself
 
@@ -43,6 +75,10 @@ You need the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
 ```powershell
 dotnet publish -c Release --self-contained true -p:SelfContained=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o release
 ```
+
+## Support
+
+If Brightness Panel is useful to you, you can [leave a tip on Ko-fi](https://ko-fi.com/neddia). It's appreciated, never expected.
 
 ## Credits
 

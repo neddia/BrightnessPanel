@@ -113,6 +113,7 @@ sealed class Flyout : Window
         if (ws.Count > 0 && s.Latitude == null) body.Children.Add(LocationCard());
         if (app.Dimmer.GammaRefused) body.Children.Add(GammaCard());
         if (!s.StartAsked && (App.FakeNewPc || !App.StartsWithWindows())) body.Children.Add(StartCard());
+        else if (!s.MenuAsked && (App.FakeNewPc || !App.InStartMenu())) body.Children.Add(MenuCard());
 
         var main = new StackPanel();
         if (ws.Count == 0) main.Children.Add(Text("No monitors found", 14, "Dim"));
@@ -130,6 +131,12 @@ sealed class Flyout : Window
         }
         if (ws.Count > 0)
         {
+            if (ws.Any(w => !w.Software))
+            {
+                var real = Text("0 to 100% is the monitor's real backlight, like its buttons.", 11, "Dim");
+                real.TextWrapping = TextWrapping.Wrap; real.Margin = new Thickness(0, 0, 0, 10);
+                main.Children.Add(real);
+            }
             var methods = new WrapPanel { Margin = new Thickness(0, 0, 0, -6) };
             var label = Text("Below 0:", 12, "Dim"); label.VerticalAlignment = VerticalAlignment.Center; label.Margin = new Thickness(0, 0, 10, 8);
             methods.Children.Add(label);
@@ -179,11 +186,11 @@ sealed class Flyout : Window
         foreach (var p in s.Presets)
         {
             var b = Chip(p.Name);
-            b.ToolTip = string.Join("\n", p.Values.Select(v => $"{(app.Workers.TryGetValue(v.Key, out var m) ? m.Name : v.Key)}  {Label(v.Value)}{PicText(p, v.Key)}"))
-                + (p.Picture.Count == 0 ? "\nBrightness only (saved before color was stored)" : "") + "\nRight-click to delete";
-            b.Click += (_, _) => Apply(p);
+            b.ToolTip = PresetTip(p);
+            if (s.ActivePreset == p.Name) Selected(b);
+            b.Click += (_, _) => TogglePreset(p);
             var del = new MenuItem { Header = $"Delete “{p.Name}”" };
-            del.Click += (_, _) => { s.Presets.Remove(p); s.Save(); Rebuild(); };
+            del.Click += (_, _) => { if (s.ActivePreset == p.Name) EndPreset(); s.Presets.Remove(p); s.Save(); Rebuild(); };
             b.ContextMenu = new ContextMenu { Items = { del } };
             chips.Children.Add(b);
         }
@@ -192,6 +199,13 @@ sealed class Flyout : Window
         if (ws.Count > 0) chips.Children.Add(add);
         presets.Children.Add(chips);
         body.Children.Add(Card(presets, 14));
+        if (About.SupportUrl != "")
+        {
+            var tip = Chip("\u2665  Support this app"); tip.FontSize = 12; tip.HorizontalAlignment = HorizontalAlignment.Center; tip.Margin = new Thickness(0, 2, 0, 2);
+            tip.ToolTip = "Leave a tip on Ko-fi (opens in your browser)";
+            tip.Click += (_, _) => About.Open(About.SupportUrl);
+            body.Children.Add(tip);
+        }
         foreach (var w in ws) UpdateRow(w);
     }
 
@@ -284,15 +298,24 @@ sealed class Flyout : Window
     }
 
     /// <summary>Shown on a new PC: everything here only works while the app is running.</summary>
-    FrameworkElement StartCard()
+    FrameworkElement StartCard() => AskCard("\uE7E8", "Start with Windows?",
+        "Night color, auto brightness and the theme only run while Brightness Panel is open. Put the app where you want to keep it first; you can change this later by right-clicking its icon by the clock.",
+        yes => { if (yes) App.MakeStartupLink(); app.Settings.StartAsked = true; });
+
+    /// <summary>Asked after the startup question, so there's only one at a time.</summary>
+    FrameworkElement MenuCard() => AskCard("\uE721", "Add to the Start menu?",
+        "Then you can find Brightness Panel by searching in Windows. You can change this later by right-clicking its icon by the clock.",
+        yes => { if (yes) App.MakeMenuLink(); app.Settings.MenuAsked = true; });
+
+    /// <summary>A yes/no question at the top of the panel.</summary>
+    FrameworkElement AskCard(string glyph, string question, string reason, Action<bool> answer)
     {
-        var s = app.Settings;
         var p = new StackPanel();
         var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-        head.Children.Add(Icon("\uE7E8"));
-        var ht = Text("Start with Windows?", 13, "Fg"); ht.FontWeight = FontWeights.SemiBold; head.Children.Add(ht);
+        head.Children.Add(Icon(glyph));
+        var ht = Text(question, 13, "Fg"); ht.FontWeight = FontWeights.SemiBold; head.Children.Add(ht);
         p.Children.Add(head);
-        var why = Text("Night color, auto brightness and the theme only run while Brightness Panel is open. Put the app where you want to keep it first; you can change this later by right-clicking its icon by the clock.", 12, "Dim");
+        var why = Text(reason, 12, "Dim");
         why.TextWrapping = TextWrapping.Wrap; why.Margin = new Thickness(0, 0, 0, 8);
         p.Children.Add(why);
         var row = new WrapPanel();
@@ -300,7 +323,7 @@ sealed class Flyout : Window
         {
             var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6);
             if (yes) Selected(b);
-            b.Click += (_, _) => { if (yes) App.MakeStartupLink(); s.StartAsked = true; s.Save(); Rebuild(); };
+            b.Click += (_, _) => { answer(yes); app.Settings.Save(); Rebuild(); };
             row.Children.Add(b);
         }
         p.Children.Add(row);
@@ -471,6 +494,7 @@ sealed class Flyout : Window
                 foreach (var w in app.Workers.Values)
                     if (w.PictureSnapshot() is { Count: > 0 } snap) preset.Picture[w.Key] = snap.ToDictionary(p => p.Key.ToString("X2"), p => p.Value);
                 app.Settings.Presets.Add(preset);
+                if (name.Equals(app.Settings.ActivePreset, StringComparison.OrdinalIgnoreCase)) app.Settings.ActivePreset = name;   // still on, new spelling
                 app.Settings.Save();
             }
             Rebuild();
@@ -496,14 +520,67 @@ sealed class Flyout : Window
         return s;
     }
 
-    void Apply(Preset p)
+    /// <summary>Presets are switches: on holds until it's switched off, then the monitors go back to how they
+    /// were, with brightness back on the schedule if there is one.</summary>
+    void TogglePreset(Preset p)
     {
+        if (app.Settings.ActivePreset == p.Name) EndPreset(); else StartPreset(p);
+        Rebuild();
+    }
+
+    void StartPreset(Preset p)
+    {
+        var s = app.Settings;
+        var levels = p.All is int all ? app.Workers.Keys.ToDictionary(k => k, _ => all) : p.Values;
+        // Going from one preset to another keeps how things were before the first.
+        var back = s.ActivePreset != null && s.PresetBack != null ? s.PresetBack : new Preset();
+        PutBack(back, k => !levels.ContainsKey(k), k => !p.Picture.ContainsKey(k));
+        foreach (var k in levels.Keys) if (app.Workers.TryGetValue(k, out var w) && w.Value >= -100) back.Values.TryAdd(k, w.Value);
+        foreach (var k in p.Picture.Keys)
+            if (app.Workers.TryGetValue(k, out var w) && w.PictureChosen() is { Count: > 0 } pic) back.Picture.TryAdd(k, pic.ToDictionary(x => x.Key.ToString("X2"), x => x.Value));
+        bool themed = back.Dark != null;
+        if (p.Dark != null && !themed) ThemeSwitch.Remember(back);
+        s.PresetBack = back; s.ActivePreset = p.Name;
+        if (p.Dark != null) app.Theme.StartPreset();
+        else if (themed) { app.Theme.EndPreset(back); back.Dark = back.DarkTaskbar = null; back.Accent = null; }
+        s.Save();
+
         balance = null;
-        foreach (var (k, v) in p.Values) if (app.Workers.TryGetValue(k, out var w)) SetWorker(w, v);
+        foreach (var (k, v) in levels) if (app.Workers.TryGetValue(k, out var w)) SetWorker(w, v);
         foreach (var (k, pic) in p.Picture)
             if (app.Workers.TryGetValue(k, out var w))
                 w.ApplyPicture(pic.ToDictionary(x => Convert.ToByte(x.Key, 16), x => x.Value));
-        foreach (var w in app.Workers.Values) UpdateRow(w);
+    }
+
+    void EndPreset()
+    {
+        var s = app.Settings;
+        var back = s.PresetBack;
+        s.ActivePreset = null; s.PresetBack = null; s.Save();
+        bool schedule = s.AutoOn && s.Latitude != null;
+        if (back != null) PutBack(back, _ => !schedule, _ => true);
+        if (back?.Dark != null) app.Theme.EndPreset(back);
+        if (s.AutoOn) app.Auto.Resume();
+    }
+
+    string PresetTip(Preset p)
+    {
+        var lines = p.All is int all ? new List<string> { $"All monitors  {Label(all)}" }
+            : p.Values.Select(v => $"{(app.Workers.TryGetValue(v.Key, out var m) ? m.Name : v.Key)}  {Label(v.Value)}{PicText(p, v.Key)}").ToList();
+        if (p.Dark is bool d) lines.Add((d ? "Dark" : "Light") + " mode" + (p.Accent is { } a ? $", {(a switch { "#0078D4" => "blue", "#E81123" => "red", _ => a })} accent color" : ""));
+        else if (p.Picture.Count == 0) lines.Add("Brightness only");
+        lines.Add(app.Settings.ActivePreset == p.Name ? "On. Click to switch it off and go back to how it was" : "Click to switch it on, and again to go back");
+        lines.Add("Right-click to delete");
+        return string.Join("\n", lines);
+    }
+
+    void PutBack(Preset back, Func<string, bool> level, Func<string, bool> picture)
+    {
+        balance = null;
+        foreach (var (k, pic) in back.Picture)
+            if (picture(k) && app.Workers.TryGetValue(k, out var w)) w.ApplyPicture(pic.ToDictionary(x => Convert.ToByte(x.Key, 16), x => x.Value), allGains: true);
+        foreach (var (k, v) in back.Values)
+            if (level(k) && app.Workers.TryGetValue(k, out var w)) SetWorker(w, v);
     }
 
     List<MonitorWorker> Active => app.Workers.Values.Where(w => w.Value >= -100 && w.State != MonState.Missing).ToList();
@@ -616,7 +693,8 @@ sealed class Flyout : Window
         var t = DateTime.Now;
         var now = string.Join(" · ", app.Workers.Values.OrderBy(w => w.Name).Select(w => $"{w.Name} {Label(app.Auto.Value(w.Key, t))}"));
         var line = $"Now {now} ({Phase(t)})";
-        if (s.AutoOn && app.Auto.PausedUntil is { } p && app.Auto.Paused) line += $"\nPaused because brightness was changed by hand, until {p:t}.";
+        if (s.AutoOn && s.ActivePreset is { } name) line += $"\nPaused while the preset “{name}” is on.";
+        else if (s.AutoOn && app.Auto.PausedUntil is { } p && app.Auto.Paused) line += $"\nPaused because brightness was changed by hand, until {p:t}.";
         return line;
     }
 
@@ -649,7 +727,7 @@ sealed class Flyout : Window
                     foreach (var w in ws.Where(w => w.Value != MonitorWorker.Unknown))
                     {
                         // First time: today's level becomes Day, a third of it Night.
-                        int day = Math.Max(30, Math.Max(0, w.Value));
+                        int day = Math.Max(30, s.PresetBack != null && s.PresetBack.Values.TryGetValue(w.Key, out var usual) ? usual : w.Value);
                         s.AutoDay.TryAdd(w.Key, day);
                         s.AutoNight.TryAdd(w.Key, (int)Math.Round(day * .35));
                     }
@@ -661,7 +739,7 @@ sealed class Flyout : Window
         }
         resumeBtn = Chip("Resume"); resumeBtn.FontSize = 12; resumeBtn.Padding = new Thickness(12, 3, 12, 3); resumeBtn.Margin = new Thickness(6, 0, 6, 6);
         resumeBtn.ToolTip = "Follow the sun again now";
-        resumeBtn.Click += (_, _) => app.Auto.Resume();
+        resumeBtn.Click += (_, _) => { if (s.ActivePreset != null) { EndPreset(); Rebuild(); } else app.Auto.Resume(); };
         onOff.Children.Add(resumeBtn);
         block.Children.Add(onOff);
 
@@ -700,8 +778,8 @@ sealed class Flyout : Window
         foreach (var y in new[] { 0.0, GraphH }) canvas.Children.Add(new System.Windows.Shapes.Line { X1 = 0, X2 = GraphW, Y1 = y, Y2 = y, Stroke = Res("TrackBg"), StrokeThickness = 1, Opacity = .6, IsHitTestVisible = false });
         foreach (var h in new[] { 6, 12, 18 }) canvas.Children.Add(VLine(X(h * 60), .45, false));
         foreach (var m in new[] { sunUp, sunDown }) if (m is int mm) canvas.Children.Add(VLine(X(mm), .8, true));
-        // one line per monitor: orange, then a lighter gold
-        var colors = new[] { Color.FromRgb(0xF0, 0x9A, 0x3E), Color.FromRgb(0xF5, 0xC8, 0x6A), Color.FromRgb(0xE0, 0x6C, 0x5A) };
+        // one line per monitor: orange, a lighter gold, then colors that are easy to tell apart
+        var colors = new[] { Color.FromRgb(0xF0, 0x9A, 0x3E), Color.FromRgb(0xF5, 0xC8, 0x6A), Color.FromRgb(0xE0, 0x6C, 0x5A), Color.FromRgb(0x4C, 0x9A, 0xE8), Color.FromRgb(0x4F, 0xB0, 0x7A), Color.FromRgb(0xA9, 0x7B, 0xD6) };
         for (int i = keys.Count - 1; i >= 0; i--)
         {
             var line = new System.Windows.Shapes.Polyline { StrokeThickness = 2, Stroke = new SolidColorBrush(colors[i % colors.Length]), IsHitTestVisible = false };
@@ -802,7 +880,7 @@ sealed class Flyout : Window
             Row("Evening", "Brightness after dusk; below 0 uses extra dimming", -100, 100, app.Auto.EveningOf(w.Key), v => Label((int)v), v => s.AutoNight[w.Key] = (int)v);
             Row("Late", "Brightness from the Late time until morning (never brighter than Evening)", -100, 100, app.Auto.LateOf(w.Key), v => Label((int)v), v => s.AutoLate[w.Key] = (int)v);
         }
-        Heading("Both");
+        if (ws.Count > 1) Heading(ws.Count == 2 ? "Both" : "All");
         // How long the sun-following part takes: Day is reached at this time today.
         string DayBy(double f)
         {
@@ -841,7 +919,7 @@ sealed class Flyout : Window
         foreach (var c in times.Children.OfType<TextBlock>()) c.VerticalAlignment = VerticalAlignment.Center;
         block.Children.Add(times);
 
-        var hint = Text("Follows the sun between Evening and Day, then eases down to Late at night. Moving a brightness slider by hand pauses this until the next sunrise or sunset.", 11, "Dim");
+        var hint = Text("Follows the sun between Evening and Day, then eases down to Late at night. Moving a brightness slider by hand pauses this until the next sunrise or sunset; a preset pauses it while it's on.", 11, "Dim");
         hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, 4, 0, 0);
         block.Children.Add(hint);
         UpdateAuto();
@@ -852,9 +930,12 @@ sealed class Flyout : Window
     bool paintRequested;
     FrameworkElement? admRow;
 
+    Preset? PresetTheme => app.Settings.ActivePreset is { } n ? app.Settings.Presets.FirstOrDefault(p => p.Name == n && p.Dark != null) : null;
+
     string ThemeStateText()
     {
         var t = app.Theme;
+        if (PresetTheme is { } p && t.Hold == null) return (p.Dark == true ? "Dark" : "Light") + " (preset)";
         if (!app.Settings.ThemeOn) return "Off";
         if (t.WantDark is not bool d) return "No location";
         return (d ? "Dark" : "Light") + (t.Hold != null ? " (held)" : "");
@@ -866,6 +947,7 @@ sealed class Flyout : Window
         var lines = new List<string>();
         if (t.Times(DateTime.Now) is { } tt) lines.Add($"Today: light from {tt.Light:t}, dark from {tt.Dark:t}");
         else lines.Add("Set a location under Night color first.");
+        if (PresetTheme is { } pt && t.Hold == null) lines.Add($"Held {(pt.Dark == true ? "dark" : "light")} while the preset “{pt.Name}” is on.");
         if (t.Hold is bool h) lines.Add($"Held {(h ? "dark" : "light")} until {t.HoldUntil:t}, then back to the schedule.");
         if (s.ThemeOn && t.Result != "") lines.Add(t.Result);
         return string.Join("\n", lines);
@@ -1002,7 +1084,7 @@ sealed class Flyout : Window
             Add(L(name), label, choose);
         }
         var source = new WrapPanel { Margin = new Thickness(0, 2, 0, 0), Children = {
-            SmallChip("Painted", s.WallDaily && !s.WallOnline, "Paint a new light-and-blue day picture and a dark night picture every day, sized for each monitor", () => { s.WallDaily = true; s.WallOnline = false; Save(); }),
+            SmallChip("Generated", s.WallDaily && !s.WallOnline, "A new light-and-blue day picture and a dark night picture every day, drawn by the app and sized for each monitor. Same place day and night, with something in it to spot; some are rare.", () => { s.WallDaily = true; s.WallOnline = false; Save(); }),
             SmallChip("Photos & art", s.WallDaily && s.WallOnline, "A new photo or painting every day and night: featured photographs from Wikimedia Commons and public-domain paintings from the Cleveland Museum of Art, picked to be light and blue by day and dark and warm at night, cropped for each monitor", () => { s.WallDaily = true; s.WallOnline = true; Save(); }),
             SmallChip("My pictures", !s.WallDaily, "Use two pictures you pick", () => { s.WallDaily = false; Save(); }) } };
         Add(L("Source"), source);
@@ -1035,15 +1117,16 @@ sealed class Flyout : Window
                     }
                     catch (Exception ex) { Log.Write("wallpaper preview: " + ex.Message); }
                 }
-                else { missing = true; box.Child = new TextBlock { Text = s.WallOnline ? "Finding…" : "Painting…", FontSize = 11, Foreground = Res("Dim"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }; }
+                else { missing = true; box.Child = new TextBlock { Text = t.PaintFailed ? "Couldn't save it" : !s.WallOnline ? "Generating…" : s.ThemeOn ? "Finding…" : "Shown once this is on", FontSize = 11, Foreground = Res("Dim"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }; }
                 var credit = f != null && f.EndsWith(".jpg") ? OnlineWallpaper.CreditFor(f) : null;
-                var capText = Text($"{cap} · {(credit != null ? credit.Title : f == null ? (s.WallOnline ? "finding a picture" : "painting") : f.EndsWith(".jpg") ? "photo" : WallpaperMaker.Style(date, t.Reroll(date)))}", 11, "Dim");
+                var capText = Text($"{cap} · {(credit != null ? credit.Title : f == null ? (t.PaintFailed ? "check the folder" : !s.WallOnline ? "generating" : s.ThemeOn ? "finding a picture" : "not downloaded yet") : f.EndsWith(".jpg") ? "photo" : WallpaperMaker.Caption(date, dark, t.Reroll(date)))}", 11, "Dim");
                 if (s.WallOnline && f != null && !f.EndsWith(".jpg"))
                 {
-                    capText.Text = $"{cap} · painted for now";
-                    capText.ToolTip = "No picture could be had for this screen, so one was painted on this PC instead.";
+                    capText.Text = $"{cap} · generated for now";
+                    capText.ToolTip = "No picture could be had for this screen, so one was generated on this PC instead.";
                 }
                 capText.Margin = new Thickness(0, 3, 0, 0); capText.Width = 124; capText.TextTrimming = TextTrimming.CharacterEllipsis;
+                if (!s.WallOnline && f != null) { capText.TextWrapping = TextWrapping.Wrap; box.ToolTip = capText.Text + "\n" + box.ToolTip; }   // names what's in it
                 if (credit != null)
                 {
                     capText.ToolTip = $"{credit.Title}\n{credit.By}\nClick to open its page";
@@ -1056,10 +1139,11 @@ sealed class Flyout : Window
                 }
                 thumbs.Children.Add(new StackPanel { Margin = new Thickness(0, 0, 8, 0), Children = { box, capText } });
             }
-            if (missing && !paintRequested) { paintRequested = true; t.PaintAhead(() => { paintRequested = false; Rebuild(); }, Rebuild); }
+            // Nothing is downloaded until the day/night theme is on.
+            if (missing && !paintRequested && !t.PaintFailed && (s.ThemeOn || !s.WallOnline)) { paintRequested = true; t.PaintAhead(() => { paintRequested = false; Rebuild(); }, Rebuild); }
             Add(new Border(), thumbs);
             var acts = new WrapPanel { Children = {
-                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Paint a different day and night picture for today", () => t.NewPair()),
+                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Generate a different day and night picture for today", () => t.NewPair()),
                 SmallChip("Open folder", false, WallpaperMaker.Folder, () => { System.IO.Directory.CreateDirectory(WallpaperMaker.Folder); System.Diagnostics.Process.Start("explorer.exe", WallpaperMaker.Folder); }) } };
             Add(new Border(), acts);
         }
@@ -1109,7 +1193,7 @@ sealed class Flyout : Window
             static string T(DateTime? t) => t?.ToString("t") ?? "–";
             lines.Add($"Now {app.Night.CurrentK}K · sunset {T(app.Night.Next(true))} · sunrise {T(app.Night.Next(false))}");
         }
-        if (s.NightOn && NightColor.FluxRunning) lines.Add("f.lux is also running, so the screens get tinted twice. Quit f.lux.");
+        if (s.NightOn && NightColor.FluxRunning) lines.Add("f.lux is running too, so your screens are tinted twice. Turn off f.lux while you use night color here.");
         foreach (var w in ws.Where(w => w.TintBlocked && !s.NightOnGpu(w.Key))) lines.Add($"{w.Name}: only tints in its Custom color preset.");
         if (s.NightOn && ws.Any(w => s.NightOnGpu(w.Key)) && HdrState.Screens() is { Count: > 0 } hdr)
             foreach (var f in Ddc.Enumerate().Where(f => hdr.Contains(f.Device) && s.NightOnGpu(f.Key)))
@@ -1145,6 +1229,12 @@ sealed class Flyout : Window
             onOff.Children.Add(b);
         }
         block.Children.Add(onOff);
+        if (!(s.NightOn && NightColor.FluxRunning))   // the status line says it more firmly then
+        {
+            var other = Text("Using f.lux or Windows Night light? Turn it off first, so your screens aren't tinted twice.", 11, "Dim");
+            other.TextWrapping = TextWrapping.Wrap; other.Margin = new Thickness(0, 0, 0, 8);
+            block.Children.Add(other);
+        }
 
         foreach (var w in ws)
         {
@@ -1341,6 +1431,13 @@ sealed class Flyout : Window
         var head = new DockPanel { Children = { r.Percent, left } };
         var panel = new StackPanel { Background = Brushes.Transparent, Margin = new Thickness(0, 0, 0, 8), Children = { head, new Grid { Children = { new Border { Width = 2, Height = 14, CornerRadius = new CornerRadius(1), Background = Res("Dim"), Opacity = .6, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }, mark, r.Slider } } } };
         System.Windows.Automation.AutomationProperties.SetName(r.Slider, name + " brightness");
+        // Say what the marks mean when the mouse is near one.
+        ToolTipService.SetInitialShowDelay(r.Slider, 250);
+        r.Slider.PreviewMouseMove += (_, e) =>
+        {
+            var tip = ControlInfo.Mark(-100 + (e.GetPosition(r.Slider).X - 12) / Math.Max(1, r.Slider.ActualWidth - 24) * 200, overlayMark);
+            if (!Equals(r.Slider.ToolTip, tip)) r.Slider.ToolTip = tip;
+        };
         r.Slider.ValueChanged += (_, e) =>
         {
             if (syncing) return;

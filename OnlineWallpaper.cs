@@ -181,6 +181,11 @@ static class OnlineWallpaper
                 }
                 catch (HttpRequestException ex) { Log.Write("online wallpaper: download failed: " + ex.Message); Failed(ex); SaveStore(); return false; }
                 catch (TaskCanceledException) { Log.Write("online wallpaper: download timed out"); Failed(null); SaveStore(); return false; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The disk is full or Windows guards the folder: no other picture would do better.
+                    Log.Write("online wallpaper: couldn't save: " + ex.Message); Failed(null); return false;
+                }
                 catch (Exception ex) { Log.Write($"online wallpaper: {it.Id}: {ex.Message}"); s.Bad.Add(it.Id); }
             }
             SaveStore();

@@ -20,33 +20,9 @@ sealed class NightColor
         this.app = app;
         timer.Tick += (_, _) => Update();
         timer.Start();
-        ImportFlux();
     }
 
     Settings S => app.Settings;
-
-    /// <summary>One-time copy of location, temperatures and wake time from f.lux.</summary>
-    void ImportFlux()
-    {
-        if (S.NightImported) return;
-        S.NightImported = true;
-        try
-        {
-            using var k = Registry.CurrentUser.OpenSubKey(@"Software\Michael Herf\flux\Preferences");
-            if (k != null)
-            {
-                // Stored as hundredths of a degree in a 32-bit field: negative longitudes wrap around.
-                if (k.GetValue("Latitude") is int lat) S.Latitude = lat / 100.0;
-                if (k.GetValue("Longitude") is int lon) S.Longitude = lon / 100.0;
-                if (k.GetValue("Indoor") is int ev && ev >= MinK && ev <= Day) S.EveningK = ev;
-                if (k.GetValue("Late") is int late && late >= MinK && late <= Day) S.LateK = late;
-                if (k.GetValue("waketime") is int wake && wake is >= 0 and < 1440) S.WakeMin = wake;
-                Log.Write($"night: imported from f.lux: {S.Latitude}, {S.Longitude}, {S.EveningK}K/{S.LateK}K, wake {S.WakeMin / 60}:{S.WakeMin % 60:00}");
-            }
-        }
-        catch (Exception ex) { Log.Write("night: f.lux import: " + ex.Message); }
-        S.Save();
-    }
 
     /// <summary>Shows a temperature for a few seconds while its slider moves, then goes back to the schedule.</summary>
     public void Preview(int k) { previewK = k; previewUntil = DateTime.UtcNow.AddSeconds(5); Update(); }

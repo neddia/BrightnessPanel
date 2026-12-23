@@ -81,7 +81,35 @@ sealed class ThemeSwitch
         return Times(now.AddDays(1))?.Light;
     }
 
-    public bool? WantDark => Hold ?? ScheduledDark(DateTime.Now);
+    public bool? WantDark => Hold ?? ActivePreset?.Dark ?? ScheduledDark(DateTime.Now);
+
+    // ---- presets ----
+
+    /// <summary>The preset that's on, if it sets the theme. It works with the day/night theme off too.</summary>
+    Preset? ActivePreset => S.ActivePreset == null ? null : S.Presets.FirstOrDefault(p => p.Name == S.ActivePreset && p.Dark != null);
+    string? backAccent; bool? backTaskbar;   // to put back once, when a preset is switched off
+
+    /// <summary>Notes the current mode and accent color, to put back later.</summary>
+    public static void Remember(Preset back)
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(PersonalizeKey);
+        back.Dark = k?.GetValue("AppsUseLightTheme") is 0;
+        back.DarkTaskbar = k?.GetValue("SystemUsesLightTheme") is 0;
+        using var a = Registry.CurrentUser.OpenSubKey(AccentKey);
+        back.Accent = a?.GetValue("AccentColorMenu") is int m ? $"#{Abgr((uint)m) & 0xFFFFFF:X6}" : null;
+    }
+
+    public void StartPreset() { Hold = null; backAccent = null; backTaskbar = null; Repair(); Changed?.Invoke(); }
+
+    /// <summary>Back to the schedule, or to how Windows looked before if there isn't one.</summary>
+    public void EndPreset(Preset back)
+    {
+        Hold = null;
+        backAccent = S.ThemeOn && S.ThemeAccent ? null : back.Accent;
+        if (S.ThemeOn && WantDark is bool d) Run(d, false);
+        else if (back.Dark is bool was) { backTaskbar = back.DarkTaskbar; Run(was, false); applied = null; }
+        Changed?.Invoke();
+    }
 
     void Tick()
     {
@@ -91,7 +119,7 @@ sealed class ThemeSwitch
     }
 
     /// <summary>After wake, unlock or start: fix whatever isn't right.</summary>
-    public void Repair() { if (S.ThemeOn && WantDark is bool d) Run(d, false); }
+    public void Repair() { if ((S.ThemeOn || ActivePreset != null) && WantDark is bool d) Run(d, false); }
 
     /// <summary>Sets every piece again, even ones that read back as right ("Fix now").</summary>
     public void Force() { if (WantDark is bool d) Run(d, true); }
@@ -115,10 +143,11 @@ sealed class ThemeSwitch
     {
         // Wallpaper first: setting it makes Windows re-save the theme, which can put an old window-frame color back.
         var parts = new List<Part>();
-        if (S.ThemeWallpaper && S.WallDaily)
+        if (!S.ThemeOn) { }   // only a preset's mode and accent color
+        else if (S.ThemeWallpaper && S.WallDaily)
         {
-            // Today's painted pair, one picture per monitor (painted here the first time it's needed).
-            var date = WallpaperMaker.PictureDate(dark, DateTime.Now);
+            // Today's pair, one picture per monitor (made the first time it's needed).
+            var date = WallpaperMaker.PictureDate(dark, DateTime.Now); WallpaperMaker.South = S.Latitude < 0;
             int rr = Reroll(date);
             Dictionary<string, string>? map = null;
             Dictionary<string, string> Map() => map ??= WallpaperMaker.Ensure(date, dark, rr, WallpaperMaker.Monitors(), S.WallOnline);
@@ -130,11 +159,13 @@ sealed class ThemeSwitch
             if (S.ThemeWallpaper && !string.IsNullOrWhiteSpace(wall) && File.Exists(wall))
                 parts.Add(new("wallpaper", () => IsWallpaper(wall), () => SetWallpaper(wall)));
         }
-        parts.Add(new("light/dark mode", () => IsMode(dark), () => SetMode(dark)));
-        if (S.ThemeAccent && ParseHex(dark ? S.AccentNight : S.AccentDay) is uint rgb)
+        bool taskbar = backTaskbar ?? dark;
+        parts.Add(new("light/dark mode", () => IsMode(dark, taskbar), () => SetMode(dark, taskbar)));
+        var accent = ActivePreset?.Accent ?? backAccent ?? (S.ThemeOn && S.ThemeAccent ? dark ? S.AccentNight : S.AccentDay : null);
+        if (ParseHex(accent) is uint rgb)
             parts.Add(new("accent color", () => IsAccent(rgb), () => SetAccent(rgb)));
         var pointer = dark ? S.PointerNight : S.PointerDay;
-        if (S.ThemePointer && PointerFiles(pointer) is string files)
+        if (S.ThemeOn && S.ThemePointer && PointerFiles(pointer) is string files)
             parts.Add(new("mouse pointer", () => IsPointer(pointer, files), () => SetPointer(pointer, files)));
         return parts;
     }
@@ -145,37 +176,73 @@ sealed class ThemeSwitch
         applied = dark;
         lock (gate)
         {
-            if (busy) { pending = (dark, force || (pending?.Force ?? false)); return; }
+            if (busy) { pending = (dark, force || (pending?.Force ?? false)); Monitor.PulseAll(gate); return; }   // cuts the checks of the one before short
             busy = true;
         }
-        var th = new Thread(() => Work(dark, force)) { IsBackground = true, Name = "theme" };
+        var th = new Thread(() => WorkAll(dark, force)) { IsBackground = true, Name = "theme" };
         th.SetApartmentState(ApartmentState.STA);   // the wallpaper interface is a COM object
         th.Start();
     }
 
-    void Work(bool dark, bool force)
+    /// <summary>Waits, but not once a newer switch is asked for. True if one is.</summary>
+    bool Superseded(int ms = 0)
+    {
+        lock (gate)
+        {
+            if (pending == null && ms > 0) Monitor.Wait(gate, ms);
+            return pending != null;
+        }
+    }
+
+    void WorkAll(bool dark, bool force)
+    {
+        bool recheck = false;   // the one before was cut short: keep an eye on what it set
+        while (true)
+        {
+            Work(dark, force, recheck);
+            bool more;
+            lock (gate)
+            {
+                more = pending != null;
+                if (pending is var (d, f)) { dark = d; force = f; pending = null; }
+                else { busy = false; backAccent = null; backTaskbar = null; }
+            }
+            app.Dispatcher.BeginInvoke(() => Changed?.Invoke());
+            if (!more) return;
+            recheck = true;
+        }
+    }
+
+    void Work(bool dark, bool force, bool recheck)
     {
         try
         {
             var parts = Parts(dark);
             var set = new List<string>();
             var failed = new List<string>();
-            // Set what's wrong, then read back after a few seconds; Windows sometimes undoes a piece a little later,
-            // so it takes two clean checks in a row to finish.
+            // Set what's wrong, then read back: soon, for a piece that didn't take at all, and again over the next
+            // seconds, since Windows sometimes undoes one a little later. Three clean checks in a row finish it.
+            // A newer switch doesn't wait for any of this.
             int clean = 0;
-            for (int attempt = 0; attempt < 5 && clean < 2; attempt++)
+            for (int attempt = 0; attempt < 6 && clean < 3; attempt++)
             {
                 var wrong = parts.Where(p => (force && attempt == 0) || !Safe(p.Ok)).ToList();
-                if (wrong.Count == 0) { clean++; if (clean < 2 && set.Count > 0) Thread.Sleep(5000); else clean = 2; continue; }
+                if (wrong.Count == 0)
+                {
+                    if (set.Count == 0 && !recheck) break;
+                    if (++clean < 3 && Superseded(clean == 1 ? 3000 : 5000)) return;
+                    continue;
+                }
                 clean = 0;
-                if (attempt == 4) { failed = wrong.Select(p => p.Name).ToList(); break; }
+                if (attempt == 5) { failed = wrong.Select(p => p.Name).ToList(); break; }
                 foreach (var p in wrong)
                 {
+                    if ((!force || attempt > 0) && Superseded()) return;   // "Fix now" gets its full first pass
                     try { p.Set(); } catch (Exception ex) { Log.Write($"theme: {p.Name}: {ex.Message}"); }
                     if (attempt == 0) set.Add(p.Name);
                     else Log.Write($"theme: {p.Name} didn't stick, setting it again");
                 }
-                Thread.Sleep(3000);   // give Explorer and DWM time, then read back
+                if (Superseded(attempt == 0 ? 700 : 3000)) return;   // give Explorer and DWM time, then read back
             }
             if (failed.Count == 0 && parts.Any(p => !Safe(p.Ok))) failed = parts.Where(p => !Safe(p.Ok)).Select(p => p.Name).ToList();
             string mode = dark ? "Dark" : "Light";
@@ -186,29 +253,22 @@ sealed class ThemeSwitch
                    : $"{mode}: everything already matches.";
         }
         catch (Exception ex) { Log.Write("theme: " + ex); Result = "Error: " + ex.Message; }
-        finally
-        {
-            (bool, bool)? next;
-            lock (gate) { next = pending; pending = null; busy = false; }
-            app.Dispatcher.BeginInvoke(() => { Changed?.Invoke(); if (next is var (d, f)) Run(d, f); });
-        }
     }
 
     static bool Safe(Func<bool> f) { try { return f(); } catch { return false; } }
 
     // Light/dark mode: the two Personalize values, then the same notice Settings sends.
-    static bool IsMode(bool dark)
+    static bool IsMode(bool dark, bool taskbar)
     {
         using var k = Registry.CurrentUser.OpenSubKey(PersonalizeKey);
-        int want = dark ? 0 : 1;
-        return k?.GetValue("AppsUseLightTheme") is int a && a == want && k.GetValue("SystemUsesLightTheme") is int s && s == want;
+        return k?.GetValue("AppsUseLightTheme") is int a && a == (dark ? 0 : 1) && k.GetValue("SystemUsesLightTheme") is int s && s == (taskbar ? 0 : 1);
     }
 
-    static void SetMode(bool dark)
+    static void SetMode(bool dark, bool taskbar)
     {
         using (var k = Registry.CurrentUser.CreateSubKey(PersonalizeKey))
         {
-            k.SetValue("SystemUsesLightTheme", dark ? 0 : 1, RegistryValueKind.DWord);
+            k.SetValue("SystemUsesLightTheme", taskbar ? 0 : 1, RegistryValueKind.DWord);
             k.SetValue("AppsUseLightTheme", dark ? 0 : 1, RegistryValueKind.DWord);
         }
         Broadcast("ImmersiveColorSet");
@@ -277,7 +337,7 @@ sealed class ThemeSwitch
 
     public int Reroll(DateTime date) => S.WallRerollDate == date.ToString("yyyy-MM-dd") ? S.WallReroll : 0;
 
-    /// <summary>"New pair": paints a different day and night picture for today and puts the right one up.</summary>
+    /// <summary>"New pair": gets a different day and night picture for today and puts the right one up.</summary>
     public void NewPair()
     {
         var date = WallpaperMaker.PictureDate(WantDark == true, DateTime.Now);
@@ -285,7 +345,6 @@ sealed class ThemeSwitch
         Repair();
     }
 
-    /// <summary>Paints today's day and night pictures in the background (for the panel's previews).</summary>
     /// <summary>Dates of the day and night pictures to show next: today's day, and tonight's night
     /// (or the current one, while it's still night after midnight).</summary>
     public (DateTime Day, DateTime Night) PreviewDates()
@@ -294,20 +353,28 @@ sealed class ThemeSwitch
         return (now.Date, now.Hour < 12 && WantDark == true ? now.Date.AddDays(-1) : now.Date);
     }
 
+    DateTime paintFailed;
+    /// <summary>The pictures couldn't be saved a moment ago (disk full, or Windows guards the Pictures folder). Without
+    /// this the panel would paint them again and again, since it asks for any that are missing each time it's drawn.</summary>
+    public bool PaintFailed => DateTime.Now - paintFailed < TimeSpan.FromMinutes(10);
+
+    /// <summary>Gets today's day and night pictures in the background (for the panel's previews).</summary>
     public void PaintAhead(Action? done = null, Action? progress = null)
     {
         if (!S.WallDaily || S.NoSave) return;
+        WallpaperMaker.South = S.Latitude < 0;
         List<WallpaperMaker.Mon> mons;
         try { mons = WallpaperMaker.Monitors(); } catch (Exception ex) { Log.Write("wallpaper: " + ex.Message); return; }
         var (dd, nd) = PreviewDates();
         Task.Run(() =>
         {
+            bool ok = mons.Count > 0;
             foreach (var (dark, date) in new[] { (false, dd), (true, nd) })
             {
-                try { WallpaperMaker.Ensure(date, dark, Reroll(date), mons, S.WallOnline); } catch (Exception ex) { Log.Write("wallpaper: " + ex.Message); }
+                try { WallpaperMaker.Ensure(date, dark, Reroll(date), mons, S.WallOnline); } catch (Exception ex) { ok = false; Log.Write("wallpaper: " + ex.Message); }
                 if (!dark && progress != null) app.Dispatcher.BeginInvoke(progress);   // show the day pair as soon as it's ready
             }
-            app.Dispatcher.BeginInvoke(() => { Changed?.Invoke(); done?.Invoke(); });
+            app.Dispatcher.BeginInvoke(() => { paintFailed = ok ? default : DateTime.Now; Changed?.Invoke(); done?.Invoke(); });
         });
     }
 
@@ -380,7 +447,7 @@ sealed class ThemeSwitch
 
     // ---- Auto Dark Mode ----
 
-    /// <summary>One-time copy of colors, wallpapers, pointer and offsets from Auto Dark Mode.</summary>
+    /// <summary>One-time copy of colors, pointer and offsets from Auto Dark Mode.</summary>
     void ImportAdm()
     {
         if (S.ThemeImported) return;
@@ -393,8 +460,6 @@ sealed class ThemeSwitch
                 string? Get(string pattern) => Regex.Match(y, pattern, RegexOptions.Multiline) is { Success: true } m ? m.Groups[1].Value.Trim().Trim('\'', '"') : null;
                 if (ParseHex(Get(@"^\s*LightHex:\s*(.+)$")) is uint l) S.AccentDay = $"#{l:X6}";
                 if (ParseHex(Get(@"^\s*DarkHex:\s*(.+)$")) is uint d) S.AccentNight = $"#{d:X6}";
-                var gw = Regex.Match(y, @"GlobalWallpaper:\s*\r?\n\s*Light:\s*(.*)\r?\n\s*Dark:\s*(.*)");
-                if (gw.Success) { S.WallDay = gw.Groups[1].Value.Trim().Trim('\''); S.WallNight = gw.Groups[2].Value.Trim().Trim('\''); }
                 if (Get(@"^\s*CursorsDark:\s*(.+)$") is string cd) S.PointerNight = cd;
                 if (Get(@"^\s*CursorsLight:\s*(.+)$") is string cl) S.PointerDay = cl;
                 if (int.TryParse(Get(@"^\s*SunsetOffsetMin:\s*(-?\d+)"), out var so)) S.DarkOffsetMin = so;
