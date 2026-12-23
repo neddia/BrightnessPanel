@@ -1,0 +1,1412 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
+
+namespace Brightness;
+
+sealed class Flyout : Window
+{
+    sealed class Row { public FrameworkElement Root = null!; public Slider Slider = null!; public TextBlock Percent = null!, Status = null!; }
+
+    readonly App app;
+    readonly StackPanel body = new() { Margin = new Thickness(12, 12, 12, 2) };
+    readonly ScrollViewer scroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
+    bool? lightTheme;
+    readonly Dictionary<string, Row> rows = new();
+    readonly Dictionary<(string, byte), (Slider Slider, TextBlock Value)> pics = new();
+    readonly Dictionary<string, Button> reverts = new();
+    readonly Dictionary<string, List<(Button Chip, int Read)>> presetChips = new();
+    Row? all;
+    bool syncing, naming, settingAll;
+    int dragging;
+
+    // Balance between monitors while using "Both": kept until one is changed on its own,
+    // so going to 0 and back up restores how they were matched.
+    Dictionary<string, int>? balance;
+    Dictionary<string, int> expected = new();
+    int balanceAt, allValue;
+
+    public Flyout(App app)
+    {
+        this.app = app;
+        Title = About.Name;
+        WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; ShowInTaskbar = false; Topmost = true;
+        Width = 400; SizeToContent = SizeToContent.Height;
+        FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
+        scroll.Content = body;
+        Content = scroll;
+        Deactivated += (_, _) => { if (!naming) Hide(); };
+        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && !naming) Hide(); };
+        SizeChanged += (_, _) => Place();
+        SourceInitialized += (_, _) =>
+        {
+            var h = new WindowInteropHelper(this).Handle;
+            int round = 2; DwmSetWindowAttribute(h, 33, ref round, 4);
+            HwndSource.FromHwnd(h)!.AddHook(Hook);
+            var g = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"); // console display state
+            RegisterPowerSettingNotification(h, ref g, 0);
+            // Way out if the screens are too dark to read: Ctrl+Alt+Home turns extra dimming off.
+            if (!RegisterHotKey(h, 1, 0x1 | 0x2 | 0x4000, 0x24)) Log.Write("hotkey Ctrl+Alt+Home is taken by another app");
+        };
+        ApplyTheme();
+        app.Night.Changed += UpdateNight;
+        app.Auto.Changed += UpdateAuto;
+        app.Theme.Changed += UpdateTheme;
+        app.Dimmer.GammaRefusedChanged += () => Dispatcher.BeginInvoke(Rebuild);
+        new WindowInteropHelper(this).EnsureHandle();   // receive display/power messages while hidden
+    }
+
+    IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
+    {
+        switch (msg)
+        {
+            case 0x7E:                                                  // WM_DISPLAYCHANGE
+            case 0x219 when w == 7:                                     // WM_DEVICECHANGE: devices changed
+            case 0x218 when w == 0x12 || w == 7:                        // WM_POWERBROADCAST: resume
+            case 0x218 when w == 0x8013 && Marshal.ReadInt32(l, 20) != 0: // display turned on or dimmed (not off)
+                app.QueueRescan(); break;
+            case 0x312: DimOff(); break;                                // WM_HOTKEY
+            case 0x1A: if (ApplyTheme()) { Rebuild(); app.UpdateTrayIcon(); } break;   // WM_SETTINGCHANGE: light/dark switched
+        }
+        return IntPtr.Zero;
+    }
+
+    public void DimOff()
+    {
+        balance = null;
+        foreach (var w in app.Workers.Values.Where(w => w.Value < 0 && w.Value != MonitorWorker.Unknown)) SetWorker(w, 0);
+    }
+
+    void SetWorker(MonitorWorker w, int v) { app.Auto.ManualChange(); w.Set(v); app.Dimmer.Apply(w); UpdateRow(w); }
+
+    public void SetLevel(MonitorWorker w, int v) { balance = null; SetWorker(w, v); }
+
+    public void ShowFlyout()
+    {
+        app.Rescan();
+        foreach (var w in app.Workers.Values) w.ReadPicture();   // pick up changes made with the monitor's buttons
+        Show(); Place(); Activate();
+        (all ?? rows.Values.FirstOrDefault())?.Slider.Focus();
+    }
+
+    void Place()
+    {
+        var wa = SystemParameters.WorkArea;
+        scroll.MaxHeight = wa.Height - 24;
+        Left = wa.Right - ActualWidth - 12; Top = wa.Bottom - ActualHeight - 12;
+    }
+
+    public void Rebuild()
+    {
+        if (dragging > 0 || naming) { foreach (var w in app.Workers.Values) UpdateRow(w); return; }
+        body.Children.Clear(); rows.Clear(); pics.Clear(); reverts.Clear(); presetChips.Clear(); nightState = null; nightStatus = null; themeState = null; themeStatus = null; admRow = null; autoState = null; autoStatus = null; resumeBtn = null; nowDot = null; all = null;
+        var ws = app.Workers.Values.OrderBy(w => w.Name).ToList();
+        var s = app.Settings;
+
+        if (ws.Count > 0 && s.Latitude == null) body.Children.Add(LocationCard());
+        if (app.Dimmer.GammaRefused) body.Children.Add(GammaCard());
+        if (!s.StartAsked && (App.FakeNewPc || !App.StartsWithWindows())) body.Children.Add(StartCard());
+
+        var main = new StackPanel();
+        if (ws.Count == 0) main.Children.Add(Text("No monitors found", 14, "Dim"));
+        if (ws.Count > 1)
+        {
+            all = MakeRow(ws.Count == 2 ? "Both" : "All", SetAll);
+            main.Children.Add(all.Root);
+            main.Children.Add(new Border { Height = 1, Margin = new Thickness(0, 2, 0, 12), Background = Res("TrackBg"), Opacity = .5 });
+        }
+        foreach (var w in ws)
+        {
+            var row = MakeRow(w.Name, v => { balance = null; SetWorker(w, v); }, s.Method == DimMethod.Auto && !w.NoContrast);
+            rows[w.Key] = row;
+            main.Children.Add(row.Root);
+        }
+        if (ws.Count > 0)
+        {
+            var methods = new WrapPanel { Margin = new Thickness(0, 0, 0, -6) };
+            var label = Text("Below 0:", 12, "Dim"); label.VerticalAlignment = VerticalAlignment.Center; label.Margin = new Thickness(0, 0, 10, 8);
+            methods.Children.Add(label);
+            foreach (var m in Enum.GetValues<DimMethod>())
+            {
+                var b = Chip(m.ToString()); b.FontSize = 12; b.Padding = new Thickness(10, 3, 10, 3); b.Margin = new Thickness(0, 0, 6, 8);
+                b.ToolTip = m switch
+                {
+                    DimMethod.Auto => "Monitor contrast first, then a dark overlay. Screens without a contrast control get only the overlay.",
+                    DimMethod.Contrast => "Monitor contrast only. Screens without a contrast control get an overlay instead.",
+                    DimMethod.Gamma => "Graphics card gamma (shared with f.lux)",
+                    _ => "Dark overlay only",
+                };
+                if (m == s.Method) Selected(b);
+                b.Click += (_, _) => { s.Method = m; s.Save(); app.Dimmer.ReapplyAll(); Rebuild(); };
+                methods.Children.Add(b);
+            }
+            main.Children.Add(methods);
+            var what = ControlInfo.Method(s.Method);
+            if (s.Method == DimMethod.Gamma && HdrState.Screens() is { Count: > 0 } hdr)
+                what += $" Windows ignores this while HDR is on ({string.Join(", ", Ddc.Enumerate().Where(f => hdr.Contains(f.Device)).Select(f => f.Name))}), so pick another way.";
+            var whatText = Text(what, 11, "Dim"); whatText.TextWrapping = TextWrapping.Wrap; whatText.Margin = new Thickness(0, 4, 0, 0);
+            main.Children.Add(whatText);
+        }
+        body.Children.Add(Card(main, 16));
+
+        if (ws.Count > 0)
+        {
+            body.Children.Add(Section("\uE790", "Contrast & color", null, s.PictureOpen, "The monitors' own contrast and red/green/blue levels", () =>
+            {
+                s.PictureOpen = !s.PictureOpen; s.Save();
+                if (s.PictureOpen) foreach (var w in ws) w.ReadPicture();
+            }, () => PictureSection(ws), out _));
+            body.Children.Add(Section("\uE708", "Night color", NightStateText(), s.NightOpen, "Warmer color after sunset", () => { s.NightOpen = !s.NightOpen; s.Save(); },
+                () => NightBlock(ws), out nightState));
+            body.Children.Add(Section("\uE706", "Auto brightness", AutoStateText(), s.AutoOpen, "Brightness rises and falls with the sun", () => { s.AutoOpen = !s.AutoOpen; s.Save(); },
+                () => AutoBlock(ws), out autoState));
+            body.Children.Add(Section("\uE771", "Day/night theme", ThemeStateText(), s.ThemeOpen, "Light theme by day, dark at night: mode, accent color, wallpaper, mouse pointer",
+                () => { s.ThemeOpen = !s.ThemeOpen; s.Save(); }, ThemeBlock, out themeState));
+        }
+
+        var presets = new StackPanel();
+        var ph = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        ph.Children.Add(Icon("\uE734")); var pt = Text("Presets", 13, "Fg"); pt.FontWeight = FontWeights.SemiBold; ph.Children.Add(pt);
+        presets.Children.Add(ph);
+        var chips = new WrapPanel { Margin = new Thickness(0, 0, 0, -8) };
+        foreach (var p in s.Presets)
+        {
+            var b = Chip(p.Name);
+            b.ToolTip = string.Join("\n", p.Values.Select(v => $"{(app.Workers.TryGetValue(v.Key, out var m) ? m.Name : v.Key)}  {Label(v.Value)}{PicText(p, v.Key)}"))
+                + (p.Picture.Count == 0 ? "\nBrightness only (saved before color was stored)" : "") + "\nRight-click to delete";
+            b.Click += (_, _) => Apply(p);
+            var del = new MenuItem { Header = $"Delete “{p.Name}”" };
+            del.Click += (_, _) => { s.Presets.Remove(p); s.Save(); Rebuild(); };
+            b.ContextMenu = new ContextMenu { Items = { del } };
+            chips.Children.Add(b);
+        }
+        var add = Chip("+ Save current"); add.Foreground = Res("Dim"); add.Background = Brushes.Transparent; add.BorderBrush = Res("TrackBg"); add.BorderThickness = new Thickness(1);
+        add.Click += (_, _) => NamePreset(chips, add);
+        if (ws.Count > 0) chips.Children.Add(add);
+        presets.Children.Add(chips);
+        body.Children.Add(Card(presets, 14));
+        foreach (var w in ws) UpdateRow(w);
+    }
+
+    static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
+
+    static bool TryLocation(string t, out double lat, out double lon)
+    {
+        lat = lon = 0;
+        var p = t.Split(',', StringSplitOptions.TrimEntries);
+        return p.Length == 2 && double.TryParse(p[0], System.Globalization.NumberStyles.Float, Inv, out lat) && double.TryParse(p[1], System.Globalization.NumberStyles.Float, Inv, out lon)
+            && Math.Abs(lat) <= 90 && Math.Abs(lon) <= 180;
+    }
+
+    void SetLocation(double lat, double lon, string zip = "", string near = "")
+    {
+        var s = app.Settings;
+        s.Latitude = Math.Round(lat, 2); s.Longitude = Math.Round(lon, 2); s.Zip = zip; s.ZipNear = near; s.Save();   // ~1 km is plenty for sun times
+        Log.Write("location set");
+        app.Night.Update(force: true); app.Auto.Update(); app.Theme.Repair();
+        Rebuild();
+    }
+
+    /// <summary>Shown until a location is set: sun times drive night color, auto brightness and the theme.</summary>
+    FrameworkElement LocationCard()
+    {
+        var p = new StackPanel();
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        head.Children.Add(Icon("\uE81D"));
+        var ht = Text("What's your ZIP code?", 13, "Fg"); ht.FontWeight = FontWeights.SemiBold; head.Children.Add(ht);
+        p.Children.Add(head);
+        var why = Text("Night color, auto brightness and the day/night theme follow sunrise and sunset where you are. Your ZIP stays on this PC: it's looked up in a list inside the app.", 12, "Dim");
+        why.TextWrapping = TextWrapping.Wrap; why.Margin = new Thickness(0, 0, 0, 8);
+        p.Children.Add(why);
+
+        var status = Text("", 12, "Dim"); status.TextWrapping = TextWrapping.Wrap; status.Visibility = Visibility.Collapsed;
+        var box = new TextBox { Width = 90, MaxLength = 10, FontSize = 12, Padding = new Thickness(6, 3, 6, 3), Margin = new Thickness(0, 0, 8, 6), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
+        System.Windows.Automation.AutomationProperties.SetName(box, "Your ZIP code");
+        var hint = Text("ZIP code", 11, "Dim"); hint.IsHitTestVisible = false; hint.Margin = new Thickness(8, 0, 0, 6); hint.VerticalAlignment = VerticalAlignment.Center;
+        box.TextChanged += (_, _) => hint.Visibility = box.Text == "" ? Visibility.Visible : Visibility.Collapsed;
+        void Save()
+        {
+            if (ZipCodes.TryFind(box.Text, out var zip, out var a, out var o, out var near)) SetLocation(a, o, zip, near);
+            else { box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D)); status.Text = "That isn't a US ZIP code. Type the 5 digits."; status.Visibility = Visibility.Visible; }
+        }
+        box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Save(); } };
+        var save = Chip("Save"); save.FontSize = 12; save.Padding = new Thickness(12, 3, 12, 3); save.Margin = new Thickness(0, 0, 0, 6); save.Click += (_, _) => Save();
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Children = { new Grid { Children = { box, hint } }, save } };
+        p.Children.Add(row);
+
+        var settingsChip = Chip("Location settings"); settingsChip.FontSize = 12; settingsChip.Padding = new Thickness(10, 3, 10, 3); settingsChip.Margin = new Thickness(0, 0, 6, 6);
+        settingsChip.Visibility = Visibility.Collapsed;
+        settingsChip.Click += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:privacy-location") { UseShellExecute = true });
+        var find = Chip("Use this PC's location"); find.FontSize = 12; find.Padding = new Thickness(10, 3, 10, 3); find.Margin = new Thickness(0, 0, 6, 6);
+        find.ToolTip = "Asks Windows, which may look it up online through Microsoft. Location has to be turned on for desktop apps.";
+        find.Click += async (_, _) =>
+        {
+            find.IsEnabled = false; status.Text = "Asking Windows…"; status.Visibility = Visibility.Visible;
+            var r = await Task.Run(PcLocation);
+            find.IsEnabled = true;
+            if (r is var (a, o)) { SetLocation(a, o, ZipCodes.Nearest(a, o)); return; }
+            status.Text = "Windows didn't give a location. Location is probably off, or not allowed for desktop apps. Turn it on in Location settings, then try again.";
+            settingsChip.Visibility = Visibility.Visible;
+        };
+        // One thing to fill in; the other way in only shows for people who need it.
+        find.Visibility = Visibility.Collapsed;
+        var abroad = Chip("Not in the US?"); abroad.FontSize = 11; abroad.Foreground = Res("Dim"); abroad.Background = Brushes.Transparent; abroad.Padding = new Thickness(0, 1, 6, 1); abroad.Margin = new Thickness(0); abroad.HorizontalAlignment = HorizontalAlignment.Left;
+        abroad.Click += (_, _) => { abroad.Visibility = Visibility.Collapsed; find.Visibility = Visibility.Visible; };
+        p.Children.Add(abroad);
+        p.Children.Add(new WrapPanel { Children = { find, settingsChip } });
+        p.Children.Add(status);
+        return Card(p, 14);
+    }
+
+    /// <summary>Windows location through the built-in Windows PowerShell (no extra parts needed); null if off or denied.</summary>
+    static (double, double)? PcLocation()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                "-NoProfile -NonInteractive -Command \"Add-Type -AssemblyName System.Device; $w=New-Object System.Device.Location.GeoCoordinateWatcher; [void]$w.TryStart($false,[TimeSpan]::FromSeconds(10)); " +
+                "for($i=0;$i -lt 20 -and $w.Position.Location.IsUnknown -and $w.Permission -ne 'Denied';$i++){Start-Sleep -Milliseconds 500}; $c=$w.Position.Location; " +
+                "if(-not $c.IsUnknown){[string]::Format([Globalization.CultureInfo]::InvariantCulture,'{0},{1}',$c.Latitude,$c.Longitude)}\"")
+            { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            var o = p.StandardOutput.ReadToEnd().Trim();
+            p.WaitForExit(15000);
+            return TryLocation(o, out var a, out var b) ? (a, b) : null;
+        }
+        catch (Exception ex) { Log.Write("location: " + ex.Message); return null; }
+    }
+
+    /// <summary>Shown on a new PC: everything here only works while the app is running.</summary>
+    FrameworkElement StartCard()
+    {
+        var s = app.Settings;
+        var p = new StackPanel();
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        head.Children.Add(Icon("\uE7E8"));
+        var ht = Text("Start with Windows?", 13, "Fg"); ht.FontWeight = FontWeights.SemiBold; head.Children.Add(ht);
+        p.Children.Add(head);
+        var why = Text("Night color, auto brightness and the theme only run while Brightness Panel is open. Put the app where you want to keep it first; you can change this later by right-clicking its icon by the clock.", 12, "Dim");
+        why.TextWrapping = TextWrapping.Wrap; why.Margin = new Thickness(0, 0, 0, 8);
+        p.Children.Add(why);
+        var row = new WrapPanel();
+        foreach (var (label, yes) in new[] { ("Yes", true), ("Not now", false) })
+        {
+            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6);
+            if (yes) Selected(b);
+            b.Click += (_, _) => { if (yes) App.MakeStartupLink(); s.StartAsked = true; s.Save(); Rebuild(); };
+            row.Children.Add(b);
+        }
+        p.Children.Add(row);
+        return Card(p, 14);
+    }
+
+    /// <summary>Shown when Windows refuses a graphics-card color change.</summary>
+    FrameworkElement GammaCard()
+    {
+        var p = new StackPanel();
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        head.Children.Add(Icon("\uE7BA"));
+        var ht = Text("Windows blocked a color change", 13, "Fg"); ht.FontWeight = FontWeights.SemiBold; head.Children.Add(ht);
+        p.Children.Add(head);
+        bool full = Gamma.FullRange;
+        var msg = Text(full
+            ? "Night color through the graphics card (or Gamma dimming) was refused even though the full range is allowed. Sign out and back in if you just allowed it. With HDR on, Windows ignores these changes; use Monitor for night color instead."
+            : "Windows only lets apps change the graphics card's colors a little, so night color is milder than you set it (and Gamma dimming less dark). Allowing the full range is a one-time setting for this PC (f.lux uses the same one) and needs admin approval.", 12, "Dim");
+        msg.TextWrapping = TextWrapping.Wrap; msg.Margin = new Thickness(0, 0, 0, 8);
+        p.Children.Add(msg);
+        var status = Text("", 12, "Dim"); status.TextWrapping = TextWrapping.Wrap; status.Visibility = Visibility.Collapsed;
+        if (!full)
+        {
+            var allow = Chip("Allow full range"); allow.FontSize = 12; allow.Padding = new Thickness(12, 3, 12, 3); allow.Margin = new Thickness(0, 0, 0, 6);
+            Selected(allow);
+            allow.Click += async (_, _) =>
+            {
+                naming = true;   // keep the panel open behind the admin prompt
+                bool ok = await Task.Run(Gamma.AllowFullRange);
+                naming = false;
+                app.Night.Update(force: true); app.Dimmer.ReapplyAll();
+                if (app.Dimmer.GammaRefused)
+                {
+                    status.Text = ok ? "Allowed. Windows may need you to sign out and back in before it takes effect." : "Not changed (the admin prompt was cancelled or failed).";
+                    status.Visibility = Visibility.Visible;
+                }
+            };
+            p.Children.Add(new WrapPanel { Children = { allow } });
+        }
+        p.Children.Add(status);
+        return Card(p, 14);
+    }
+
+    /// <summary>Rounded panel that groups one part of the flyout.</summary>
+    Border Card(UIElement content, double pad) => new()
+    {
+        Background = Res("Card"), BorderBrush = Res("CardEdge"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(pad, pad - 2, pad, pad - 2), Margin = new Thickness(0, 0, 0, 10), Child = content,
+    };
+
+    static TextBlock Icon(string glyph)
+    {
+        var t = Text(glyph, 14, "Dim");
+        t.FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+        t.VerticalAlignment = VerticalAlignment.Center; t.Margin = new Thickness(0, 1, 10, 0);
+        DockPanel.SetDock(t, Dock.Left);
+        return t;
+    }
+
+    void Selected(Button b) { b.SetResourceReference(BackgroundProperty, "Accent"); b.SetResourceReference(ForegroundProperty, "OnAccent"); }
+
+    /// <summary>A card with a clickable header (icon, title, state, chevron) that opens and closes its content.</summary>
+    Border Section(string glyph, string title, string? state, bool open, string tip, Action toggle, Func<FrameworkElement> content, out TextBlock? stateText)
+    {
+        var head = new DockPanel { LastChildFill = true };
+        // one chevron, turned: pointing right when closed, down when open
+        var spin = new RotateTransform(open ? 90 : 0);
+        var chevron = Text("\uE76C", 10, "Dim"); chevron.FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+        chevron.VerticalAlignment = VerticalAlignment.Center; chevron.Margin = new Thickness(10, 1, 0, 0);
+        chevron.RenderTransformOrigin = new Point(.5, .5); chevron.RenderTransform = spin;
+        DockPanel.SetDock(chevron, Dock.Right); head.Children.Add(chevron);
+        stateText = null;
+        if (state != null)
+        {
+            stateText = Text(state, 12, "Dim"); stateText.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(stateText, Dock.Right); head.Children.Add(stateText);
+        }
+        head.Children.Add(Icon(glyph));
+        var t = Text(title, 13, "Fg"); t.FontWeight = FontWeights.SemiBold; t.VerticalAlignment = VerticalAlignment.Center;
+        head.Children.Add(t);
+        var btn = Chip(""); btn.Content = head; btn.Background = Brushes.Transparent; btn.Margin = new Thickness(0);
+        btn.Padding = new Thickness(12, 9, 12, 9); btn.HorizontalAlignment = HorizontalAlignment.Stretch; btn.ToolTip = tip;
+        System.Windows.Automation.AutomationProperties.SetName(btn, title);
+        var panel = new StackPanel { Children = { btn } };
+        Border? holder = null;   // clips the content while it slides open or shut
+        Border Holder()
+        {
+            var c = content();
+            c.Margin = new Thickness(12, 0, 12, 8);
+            return new Border { ClipToBounds = true, Child = c };
+        }
+        if (open) { holder = Holder(); panel.Children.Add(holder); }
+        bool isOpen = open;
+        btn.Click += (_, _) =>
+        {
+            if (animating) return;
+            toggle(); isOpen = !isOpen;
+            if (!IsVisible) { Rebuild(); return; }
+            if (isOpen) { holder = Holder(); holder.Height = 0; panel.Children.Add(holder); }
+            var h = holder!;
+            h.Child.Measure(new Size(panel.ActualWidth, double.PositiveInfinity));
+            double full = h.Child.DesiredSize.Height;
+            Slide(h, isOpen ? 0 : h.ActualHeight, isOpen ? full : 0, spin, isOpen ? 90 : 0, () =>
+            {
+                if (isOpen) h.Height = double.NaN;
+                else { panel.Children.Remove(h); holder = null; }
+            });
+        };
+        var card = Card(panel, 3); card.Padding = new Thickness(3);
+        return card;
+    }
+
+    bool animating;
+
+    /// <summary>Grows or shrinks a section's content, resizing the panel along with it (anchored at the
+    /// bottom, by the taskbar) in one move per frame so it doesn't shake.</summary>
+    void Slide(Border h, double from, double to, RotateTransform spin, double angle, Action done)
+    {
+        animating = true;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var wa = SystemParameters.WorkArea;
+        double chrome = ActualHeight - scroll.ActualHeight;                       // anything around the scroller
+        double rest = scroll.ExtentHeight - h.ActualHeight;                      // everything but this section's content
+        double startAngle = spin.Angle;
+        SizeToContent = SizeToContent.Manual;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        const double ms = 220;
+        EventHandler? tick = null;
+        tick = (_, _) =>
+        {
+            double t = Math.Min(1, clock.Elapsed.TotalMilliseconds / ms);
+            double e = 1 - Math.Pow(1 - t, 3);                                    // ease out
+            double v = from + (to - from) * e;
+            h.Height = v;
+            spin.Angle = startAngle + (angle - startAngle) * e;
+            // the window: as tall as the content wants, up to the screen limit
+            double winH = chrome + Math.Min(rest + v, scroll.MaxHeight);
+            int px = (int)Math.Round((wa.Right - ActualWidth - 12) * dpi.DpiScaleX), py = (int)Math.Round((wa.Bottom - winH - 12) * dpi.DpiScaleY);
+            SetWindowPos(hwnd, IntPtr.Zero, px, py, (int)Math.Round(ActualWidth * dpi.DpiScaleX), (int)Math.Round(winH * dpi.DpiScaleY), 0x0004 | 0x0010);   // no z-order, no activate
+            if (t >= 1)
+            {
+                System.Windows.Media.CompositionTarget.Rendering -= tick;
+                done();
+                SizeToContent = SizeToContent.Height;
+                animating = false;
+                Place();
+            }
+        };
+        System.Windows.Media.CompositionTarget.Rendering += tick;
+    }
+
+    void NamePreset(WrapPanel chips, Button add)
+    {
+        naming = true;
+        chips.Children.Remove(add);
+        var box = new TextBox { Width = 150, FontSize = 13, Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 0, 8, 8), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("Accent") };
+        bool closed = false;
+        void Finish(bool save)
+        {
+            if (closed) return;
+            closed = true; naming = false;
+            var name = box.Text.Trim();
+            if (save && name != "")
+            {
+                app.Settings.Presets.RemoveAll(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                var preset = new Preset { Name = name, Values = app.Workers.Values.Where(w => w.Value >= -100).ToDictionary(w => w.Key, w => w.Value) };
+                foreach (var w in app.Workers.Values)
+                    if (w.PictureSnapshot() is { Count: > 0 } snap) preset.Picture[w.Key] = snap.ToDictionary(p => p.Key.ToString("X2"), p => p.Value);
+                app.Settings.Presets.Add(preset);
+                app.Settings.Save();
+            }
+            Rebuild();
+            if (!IsActive) Hide();
+        }
+        box.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) { e.Handled = true; Finish(true); }
+            else if (e.Key == Key.Escape) { e.Handled = true; Finish(false); }
+        };
+        box.LostKeyboardFocus += (_, _) => Dispatcher.BeginInvoke(() => Finish(false));
+        chips.Children.Add(box);
+        box.Focus();
+    }
+
+    string PicText(Preset p, string key)
+    {
+        if (!p.Picture.TryGetValue(key, out var d)) return "";
+        var s = "";
+        if (d.TryGetValue("14", out var pre) && app.Workers.TryGetValue(key, out var w) && w.ColorPresets?.FirstOrDefault(x => x.Write == pre) is { Name: { } n }) s += $", {n}";
+        if (d.TryGetValue("12", out var c)) s += $", contrast {c}";
+        if (d.TryGetValue("16", out var r) && d.TryGetValue("18", out var g) && d.TryGetValue("1A", out var b)) s += $", RGB {r}/{g}/{b}";
+        return s;
+    }
+
+    void Apply(Preset p)
+    {
+        balance = null;
+        foreach (var (k, v) in p.Values) if (app.Workers.TryGetValue(k, out var w)) SetWorker(w, v);
+        foreach (var (k, pic) in p.Picture)
+            if (app.Workers.TryGetValue(k, out var w))
+                w.ApplyPicture(pic.ToDictionary(x => Convert.ToByte(x.Key, 16), x => x.Value));
+        foreach (var w in app.Workers.Values) UpdateRow(w);
+    }
+
+    List<MonitorWorker> Active => app.Workers.Values.Where(w => w.Value >= -100 && w.State != MonState.Missing).ToList();
+
+    void SetAll(int v)
+    {
+        var known = Active;
+        if (known.Count == 0) return;
+        if (balance == null || known.Any(w => !balance.ContainsKey(w.Key)))
+        {
+            balance = known.ToDictionary(w => w.Key, w => w.Value);
+            balanceAt = (int)Math.Round(known.Average(w => w.Value));
+        }
+        allValue = v;
+        settingAll = true;
+        // Scale toward 0 or 100 so every monitor reaches both ends but keeps its relative level between.
+        foreach (var w in known)
+        {
+            double b = balance[w.Key];
+            double t = v < 0 ? v
+                     : balance.Values.Any(x => x < 0) ? b + (v - balanceAt)
+                     : v <= balanceAt ? (balanceAt == 0 ? b : b * v / balanceAt)
+                                      : b + (100 - b) * (v - balanceAt) / (100.0 - balanceAt);
+            expected[w.Key] = Math.Clamp((int)Math.Round(t), -100, 100);
+            SetWorker(w, expected[w.Key]);
+        }
+        settingAll = false;
+    }
+
+    void SyncAll()
+    {
+        if (all == null || settingAll || all.Slider.IsMouseCaptureWithin) return;
+        var known = Active;
+        if (known.Count == 0) { all.Percent.Text = "–"; return; }
+        // Forget the balance if something else (monitor buttons, another app) changed the levels.
+        if (balance != null && known.Any(w => !expected.TryGetValue(w.Key, out var x) || Math.Abs(x - w.Value) > 2)) balance = null;
+        Put(all, balance != null ? allValue : (int)Math.Round(known.Average(w => w.Value)));
+    }
+
+    public void UpdateRow(MonitorWorker w)
+    {
+        if (!rows.TryGetValue(w.Key, out var r)) return;
+        if (w.Value == MonitorWorker.Unknown) r.Percent.Text = "–";
+        else if (!r.Slider.IsMouseCaptureWithin) Put(r, w.Value);
+        var info = ControlInfo.Describe(app.Settings.Method, w.Value, w.Software, Ddc.IsLaptop(w.Key), w.NoContrast, w.Silent);
+        r.Status.Text = w.State switch { MonState.Missing => "Off or disconnected", MonState.Connecting => "Connecting…", _ => info.Short };
+        ((FrameworkElement)r.Status.Parent).ToolTip = w.State == MonState.Ready ? info.Tip : null;
+        r.Root.Opacity = w.State == MonState.Missing ? .45 : 1;
+        r.Slider.IsEnabled = w.State != MonState.Missing;   // while connecting it still works: the value is queued
+        SyncAll();
+
+        var pic = w.Picture;
+        foreach (var (code, _) in MonitorWorker.PictureCodes)
+        {
+            if (!pics.TryGetValue((w.Key, code), out var p)) continue;
+            if (pic.TryGetValue(code, out var v))
+            {
+                p.Slider.IsEnabled = w.State != MonState.Missing;
+                if (!p.Slider.IsMouseCaptureWithin)
+                {
+                    syncing = true; p.Slider.Maximum = v.Max; p.Slider.Value = v.Cur; syncing = false;
+                    p.Value.Text = v.Cur.ToString();
+                }
+            }
+            else { p.Slider.IsEnabled = false; p.Value.Text = w.PictureTried ? "n/a" : "–"; }
+            p.Value.ToolTip = p.Value.Text == "n/a" ? "The monitor didn't report this one. Reopen the panel to ask again." : null;
+        }
+        if (presetChips.TryGetValue(w.Key, out var chipList))
+        {
+            int? cur = pic.TryGetValue(MonitorWorker.PresetCode, out var pc) ? pc.Cur : null;
+            foreach (var (b, read) in chipList)
+            {
+                bool on = read == cur;
+                if (on) Selected(b);
+                else { b.SetResourceReference(BackgroundProperty, "ChipBg"); b.SetResourceReference(ForegroundProperty, "Fg"); }
+            }
+        }
+        if (reverts.TryGetValue(w.Key, out var rv)) rv.Visibility = w.PictureChanged ? Visibility.Visible : Visibility.Hidden;
+    }
+
+    Button? resumeBtn;
+    TextBlock? nightState, autoState;
+    TextBlock? autoStatus;
+    System.Windows.Shapes.Ellipse? nowDot;
+    const double GraphW = 300, GraphH = 64;
+    double graphLo;   // brightness at the graph's bottom edge (0, or lower if a level uses extra dimming)
+    double GraphY(double v) => (1 - (v - graphLo) / (100 - graphLo)) * GraphH;
+
+    string AutoStateText()
+    {
+        var s = app.Settings;
+        return !s.AutoOn ? "Off" : app.Auto.Paused ? "Paused" : "On";
+    }
+
+    /// <summary>Where the day is, in words.</summary>
+    string Phase(DateTime t)
+    {
+        var a = app.Auto; var keys = app.Workers.Keys.ToList();
+        int now = keys.Sum(k => a.Value(k, t)), soon = keys.Sum(k => a.Value(k, t.AddMinutes(5)));
+        if (a.LateAmount(t) >= .99) return "Late";
+        if (soon > now) return "brightening";
+        if (soon < now) return a.LateAmount(t) > 0 ? "going to Late" : "dimming";
+        return a.Level(t) >= .995 ? "Day" : "Evening";
+    }
+
+    string AutoStatusText()
+    {
+        var s = app.Settings;
+        if (s.Latitude == null) return "Set a location under Night color first.";
+        var t = DateTime.Now;
+        var now = string.Join(" · ", app.Workers.Values.OrderBy(w => w.Name).Select(w => $"{w.Name} {Label(app.Auto.Value(w.Key, t))}"));
+        var line = $"Now {now} ({Phase(t)})";
+        if (s.AutoOn && app.Auto.PausedUntil is { } p && app.Auto.Paused) line += $"\nPaused because brightness was changed by hand, until {p:t}.";
+        return line;
+    }
+
+    public void UpdateAuto()
+    {
+        if (autoState != null) autoState.Text = AutoStateText();
+        if (autoStatus != null) autoStatus.Text = AutoStatusText();
+        if (resumeBtn != null) resumeBtn.Visibility = app.Settings.AutoOn && app.Auto.Paused ? Visibility.Visible : Visibility.Collapsed;
+        if (nowDot != null)
+        {
+            var n = DateTime.Now;
+            System.Windows.Controls.Canvas.SetLeft(nowDot, (n.Hour * 60 + n.Minute) / 1440.0 * GraphW - 4);
+            if (app.Workers.Keys.OrderBy(k => app.Workers[k].Name).FirstOrDefault() is { } k0) System.Windows.Controls.Canvas.SetTop(nowDot, GraphY(app.Auto.Value(k0, n)) - 4);
+        }
+    }
+
+    FrameworkElement AutoBlock(List<MonitorWorker> ws)
+    {
+        var s = app.Settings;
+        var block = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+
+        var onOff = new WrapPanel();
+        foreach (var (label, on) in new[] { ("On", true), ("Off", false) })
+        {
+            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6);
+            if (s.AutoOn == on) Selected(b);
+            b.Click += (_, _) =>
+            {
+                if (on)
+                    foreach (var w in ws.Where(w => w.Value != MonitorWorker.Unknown))
+                    {
+                        // First time: today's level becomes Day, a third of it Night.
+                        int day = Math.Max(30, Math.Max(0, w.Value));
+                        s.AutoDay.TryAdd(w.Key, day);
+                        s.AutoNight.TryAdd(w.Key, (int)Math.Round(day * .35));
+                    }
+                s.AutoOn = on; s.Save();
+                if (on) app.Auto.Resume();
+                Rebuild();
+            };
+            onOff.Children.Add(b);
+        }
+        resumeBtn = Chip("Resume"); resumeBtn.FontSize = 12; resumeBtn.Padding = new Thickness(12, 3, 12, 3); resumeBtn.Margin = new Thickness(6, 0, 6, 6);
+        resumeBtn.ToolTip = "Follow the sun again now";
+        resumeBtn.Click += (_, _) => app.Auto.Resume();
+        onOff.Children.Add(resumeBtn);
+        block.Children.Add(onOff);
+
+        autoStatus = Text("", 12, "Dim"); autoStatus.TextWrapping = TextWrapping.Wrap; autoStatus.Margin = new Thickness(0, 0, 0, 6);
+        block.Children.Add(autoStatus);
+
+        // Today: each monitor's brightness from midnight to midnight.
+        var day0 = DateTime.Today;
+        var keys = ws.Select(w => w.Key).ToList();
+        var vals = keys.ToDictionary(k => k, _ => new double[1441]);
+        var el = new double[1441];
+        for (int m = 0; m <= 1440; m++)
+        {
+            var t = day0.AddMinutes(m);
+            foreach (var k in keys) vals[k][m] = app.Auto.Value(k, t);
+            el[m] = s.Latitude is double la && s.Longitude is double lo ? NightColor.SunElevation(t.ToUniversalTime(), la, lo) : 0;
+        }
+        graphLo = Math.Min(0, keys.Count == 0 ? 0 : keys.Min(k => vals[k].Min()));
+        static double X(int m) => m / 1440.0 * GraphW;
+        string Clock(int m) => day0.AddMinutes(m).ToString("t");
+        // Sunrise/sunset: the sun's top edge at the horizon (-0.83°, with refraction).
+        int? sunUp = null, sunDown = null;
+        for (int m = 1; m <= 1440; m++)
+        {
+            if (sunUp == null && el[m - 1] < -0.833 && el[m] >= -0.833) sunUp = m;
+            if (el[m - 1] >= -0.833 && el[m] < -0.833) sunDown = m;
+        }
+
+        var canvas = new System.Windows.Controls.Canvas { Width = GraphW, Height = GraphH, Margin = new Thickness(0, 2, 0, 2), HorizontalAlignment = HorizontalAlignment.Left, ClipToBounds = false, Background = Brushes.Transparent };
+        System.Windows.Shapes.Line VLine(double x, double opacity, bool dashed)
+        {
+            var l = new System.Windows.Shapes.Line { X1 = x, X2 = x, Y1 = 0, Y2 = GraphH, Stroke = Res(dashed ? "Dim" : "TrackBg"), StrokeThickness = 1, Opacity = opacity, IsHitTestVisible = false };
+            if (dashed) l.StrokeDashArray = new DoubleCollection { 3, 3 };
+            return l;
+        }
+        foreach (var y in new[] { 0.0, GraphH }) canvas.Children.Add(new System.Windows.Shapes.Line { X1 = 0, X2 = GraphW, Y1 = y, Y2 = y, Stroke = Res("TrackBg"), StrokeThickness = 1, Opacity = .6, IsHitTestVisible = false });
+        foreach (var h in new[] { 6, 12, 18 }) canvas.Children.Add(VLine(X(h * 60), .45, false));
+        foreach (var m in new[] { sunUp, sunDown }) if (m is int mm) canvas.Children.Add(VLine(X(mm), .8, true));
+        // one line per monitor: orange, then a lighter gold
+        var colors = new[] { Color.FromRgb(0xF0, 0x9A, 0x3E), Color.FromRgb(0xF5, 0xC8, 0x6A), Color.FromRgb(0xE0, 0x6C, 0x5A) };
+        for (int i = keys.Count - 1; i >= 0; i--)
+        {
+            var line = new System.Windows.Shapes.Polyline { StrokeThickness = 2, Stroke = new SolidColorBrush(colors[i % colors.Length]), IsHitTestVisible = false };
+            for (int m = 0; m <= 1440; m += 4) line.Points.Add(new Point(X(m), GraphY(vals[keys[i]][m])));
+            canvas.Children.Add(line);
+        }
+        nowDot = new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, Fill = Res("Fg"), IsHitTestVisible = false };
+        canvas.Children.Add(nowDot);
+        var cursor = VLine(0, .9, false); cursor.Stroke = Res("Fg"); cursor.Visibility = Visibility.Collapsed; canvas.Children.Add(cursor);
+
+        // Sunrise and sunset times above the dashed lines.
+        var top = new System.Windows.Controls.Canvas { Width = GraphW, Height = 14, HorizontalAlignment = HorizontalAlignment.Left };
+        void Place(System.Windows.Controls.Canvas c, string txt, double x, double w)
+        {
+            var t = Text(txt, 10, "Dim"); t.Width = w; t.TextAlignment = TextAlignment.Center;
+            System.Windows.Controls.Canvas.SetLeft(t, Math.Clamp(x - w / 2, -14, GraphW - w + 14));
+            c.Children.Add(t);
+        }
+        if (sunUp is int r0) Place(top, "sunrise " + Clock(r0), X(r0), 96);
+        if (sunDown is int s0) Place(top, "sunset " + Clock(s0), X(s0), 96);
+
+        // Hour labels under the graph.
+        var axis = new System.Windows.Controls.Canvas { Width = GraphW, Height = 14, HorizontalAlignment = HorizontalAlignment.Left };
+        foreach (var (h, txt) in new[] { (0, "12 AM"), (6, "6 AM"), (12, "noon"), (18, "6 PM"), (24, "12 AM") }) Place(axis, txt, X(h * 60), 44);
+
+        // The day in one line: when it brightens and reaches Day, when it's back to Evening, and Late.
+        string summary = "";
+        if (s.Latitude != null)
+        {
+            var lv = Enumerable.Range(0, 1441).Select(m => app.Auto.Level(day0.AddMinutes(m))).ToArray();
+            int up = Array.FindIndex(lv, v => v > .005), full = Array.FindIndex(lv, v => v >= .995);
+            int fullEnd = Array.FindLastIndex(lv, v => v >= .995), down = Array.FindLastIndex(lv, v => v > .005);
+            string Hm12(int m) => day0.AddMinutes(m).ToString("t");
+            summary = up < 0 ? "The sun stays too low today: Evening all day."
+                : $"Brightens {Clock(up)} – {Clock(full)} · Day until {Clock(fullEnd)} · Evening by {Clock(down + 1)}";
+            summary += $" · Late {Hm12(app.Auto.LateFrom)} – {Hm12(app.Auto.LateTo)}";
+        }
+        // Two lines tall whatever it says, so hovering doesn't resize the panel (which made the graph jump).
+        var info = Text(summary, 11, "Dim"); info.TextWrapping = TextWrapping.Wrap; info.Margin = new Thickness(34, 2, 0, 6); info.Width = GraphW;
+        info.Height = 2 * 11 * 1.34; info.TextTrimming = TextTrimming.CharacterEllipsis;
+        canvas.MouseMove += (_, e) =>
+        {
+            int m = (int)Math.Clamp(e.GetPosition(canvas).X / GraphW * 1440, 0, 1440);
+            cursor.X1 = cursor.X2 = X(m); cursor.Visibility = Visibility.Visible;
+            var t = day0.AddMinutes(m);
+            var levels = string.Join(" · ", ws.OrderBy(w => w.Name).Select(w => $"{w.Name} {Label((int)Math.Round(vals[w.Key][m]))}"));
+            info.Text = $"{Clock(m)}: {levels} ({Phase(t)})";
+            info.SetResourceReference(TextBlock.ForegroundProperty, "Fg");
+        };
+        canvas.MouseLeave += (_, _) =>
+        {
+            cursor.Visibility = Visibility.Collapsed;
+            info.Text = summary; info.SetResourceReference(TextBlock.ForegroundProperty, "Dim");
+        };
+
+        top.Margin = new Thickness(34, 0, 0, 0);
+        block.Children.Add(top);
+        var graphRow = new StackPanel { Orientation = Orientation.Horizontal };
+        var yLabels = new Grid { Width = 34, Height = GraphH };
+        var dl = Text("100%", 10, "Dim"); dl.VerticalAlignment = VerticalAlignment.Top; var nl = Text(graphLo < 0 ? Label((int)graphLo) : "0", 10, "Dim"); nl.VerticalAlignment = VerticalAlignment.Bottom;
+        yLabels.Children.Add(dl); yLabels.Children.Add(nl);
+        graphRow.Children.Add(yLabels); graphRow.Children.Add(canvas);
+        block.Children.Add(graphRow);
+        axis.Margin = new Thickness(34, 0, 0, 0);
+        block.Children.Add(axis);
+        block.Children.Add(info);
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(74) });
+        int row = 0;
+        Slider Row(string name, string tip, double min, double max, double val, Func<double, string> show, Action<double> set)
+        {
+            grid.RowDefinitions.Add(new RowDefinition());
+            var label = Text(name, 13, "Fg"); label.VerticalAlignment = VerticalAlignment.Center; label.ToolTip = tip;
+            var value = Text(show(val), 13, "Fg"); value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Right;
+            var sl = new Slider { Height = 26, Minimum = min, Maximum = max, Value = val };
+            System.Windows.Automation.AutomationProperties.SetName(sl, "Auto " + name);
+            sl.ValueChanged += (_, e) => { value.Text = show(e.NewValue); set(e.NewValue); s.Save(); if (s.AutoOn) app.Auto.Resume(); };
+            sl.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => Rebuild()));   // redraw the curve
+            Grid.SetRow(label, row); Grid.SetRow(sl, row); Grid.SetRow(value, row);
+            Grid.SetColumn(sl, 1); Grid.SetColumn(value, 2);
+            grid.Children.Add(label); grid.Children.Add(sl); grid.Children.Add(value);
+            row++;
+            return sl;
+        }
+        void Heading(string text)
+        {
+            grid.RowDefinitions.Add(new RowDefinition());
+            var h = Text(text, 12, "Dim"); h.FontWeight = FontWeights.SemiBold; h.Margin = new Thickness(0, 4, 0, 0);
+            Grid.SetRow(h, row); Grid.SetColumnSpan(h, 3); grid.Children.Add(h); row++;
+        }
+        foreach (var w in ws)
+        {
+            Heading(w.Name);
+            Row("Day", "Brightness with the sun up", 0, 100, app.Auto.DayOf(w.Key), v => Label((int)v), v => s.AutoDay[w.Key] = (int)v);
+            Row("Evening", "Brightness after dusk; below 0 uses extra dimming", -100, 100, app.Auto.EveningOf(w.Key), v => Label((int)v), v => s.AutoNight[w.Key] = (int)v);
+            Row("Late", "Brightness from the Late time until morning (never brighter than Evening)", -100, 100, app.Auto.LateOf(w.Key), v => Label((int)v), v => s.AutoLate[w.Key] = (int)v);
+        }
+        Heading("Both");
+        // How long the sun-following part takes: Day is reached at this time today.
+        string DayBy(double f)
+        {
+            var old = s.AutoFullFrac; s.AutoFullFrac = f;
+            var t = Enumerable.Range(0, 1441).Select(m => day0.AddMinutes(m)).FirstOrDefault(x => app.Auto.Level(x) >= .995);
+            s.AutoFullFrac = old;
+            return t == default ? "—" : Math.Abs(f - 1) < .001 ? "noon" : t.ToString("t");
+        }
+        var curve = Row("Day by", "How gradual the change with the sun is: Day is reached at this time (today). All the way right is the most gradual: it peaks at noon.",
+            10, 100, s.AutoFullFrac * 100, v => DayBy(Math.Round(v / 5) * 5 / 100), v => s.AutoFullFrac = Math.Round(v / 5) * 5 / 100);
+        curve.TickFrequency = 5; curve.IsSnapToTickEnabled = true;
+        block.Children.Add(grid);
+
+        TextBox Box(int minutes, string name, Action<int> set)
+        {
+            var box = new TextBox { Text = $"{minutes / 60:00}:{minutes % 60:00}", Width = 52, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(6, 0, 6, 0), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
+            System.Windows.Automation.AutomationProperties.SetName(box, name);
+            void Commit()
+            {
+                if (TimeSpan.TryParse(box.Text.Trim(), out var ts) && ts >= TimeSpan.Zero && ts < TimeSpan.FromDays(1))
+                {
+                    if ((int)ts.TotalMinutes == minutes) return;
+                    set((int)ts.TotalMinutes); s.Save(); if (s.AutoOn) app.Auto.Resume(); Rebuild();
+                }
+                else box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+            }
+            box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Commit(); } };
+            box.LostKeyboardFocus += (_, _) => Commit();
+            return box;
+        }
+        var times = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        times.Children.Add(Text("Late from", 12, "Dim"));
+        times.Children.Add(Box(app.Auto.LateFrom, "Late from", v => s.AutoLateFrom = v));
+        times.Children.Add(Text("to", 12, "Dim"));
+        times.Children.Add(Box(app.Auto.LateTo, "Late until", v => s.AutoLateTo = v));
+        foreach (var c in times.Children.OfType<TextBlock>()) c.VerticalAlignment = VerticalAlignment.Center;
+        block.Children.Add(times);
+
+        var hint = Text("Follows the sun between Evening and Day, then eases down to Late at night. Moving a brightness slider by hand pauses this until the next sunrise or sunset.", 11, "Dim");
+        hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, 4, 0, 0);
+        block.Children.Add(hint);
+        UpdateAuto();
+        return block;
+    }
+
+    TextBlock? themeState, themeStatus;
+    bool paintRequested;
+    FrameworkElement? admRow;
+
+    string ThemeStateText()
+    {
+        var t = app.Theme;
+        if (!app.Settings.ThemeOn) return "Off";
+        if (t.WantDark is not bool d) return "No location";
+        return (d ? "Dark" : "Light") + (t.Hold != null ? " (held)" : "");
+    }
+
+    string ThemeStatusText()
+    {
+        var t = app.Theme; var s = app.Settings;
+        var lines = new List<string>();
+        if (t.Times(DateTime.Now) is { } tt) lines.Add($"Today: light from {tt.Light:t}, dark from {tt.Dark:t}");
+        else lines.Add("Set a location under Night color first.");
+        if (t.Hold is bool h) lines.Add($"Held {(h ? "dark" : "light")} until {t.HoldUntil:t}, then back to the schedule.");
+        if (s.ThemeOn && t.Result != "") lines.Add(t.Result);
+        return string.Join("\n", lines);
+    }
+
+    public void UpdateTheme()
+    {
+        if (themeState != null) themeState.Text = ThemeStateText();
+        if (themeStatus != null) themeStatus.Text = ThemeStatusText();
+        if (admRow != null) admRow.Visibility = app.Settings.ThemeOn && ThemeSwitch.AdmSwitching() ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    FrameworkElement ThemeBlock()
+    {
+        var s = app.Settings; var t = app.Theme;
+        var block = new StackPanel();
+        Button SmallChip(string text, bool on, string? tip, Action click)
+        {
+            var b = Chip(text); b.FontSize = 12; b.Padding = new Thickness(10, 3, 10, 3); b.Margin = new Thickness(0, 0, 6, 6); b.ToolTip = tip;
+            if (on) Selected(b);
+            b.Click += (_, _) => { click(); Rebuild(); };
+            return b;
+        }
+        void Save() { s.Save(); if (s.ThemeOn) t.Repair(); }
+
+        block.Children.Add(new WrapPanel { Children = {
+            SmallChip("On", s.ThemeOn, null, () => { s.ThemeOn = true; s.Save(); t.Repair(); }),
+            SmallChip("Off", !s.ThemeOn, null, () => { s.ThemeOn = false; s.Save(); t.Off(); }) } });
+        if (s.ThemeOn)
+        {
+            var acts = new WrapPanel();
+            bool dark = t.WantDark == true;
+            acts.Children.Add(SmallChip("Light now", t.Hold == false, "Stay light until the next scheduled switch", () => t.SetHold(false)));
+            acts.Children.Add(SmallChip("Dark now", t.Hold == true, "Stay dark until the next scheduled switch", () => t.SetHold(true)));
+            if (t.Hold != null) acts.Children.Add(SmallChip("Back to schedule", false, null, () => t.SetHold(null)));
+            acts.Children.Add(SmallChip("Fix now", false, "Set everything again, even what already looks right", () => t.Force()));
+            block.Children.Add(acts);
+        }
+        themeStatus = Text(ThemeStatusText(), 12, "Dim"); themeStatus.TextWrapping = TextWrapping.Wrap; themeStatus.Margin = new Thickness(0, 0, 0, 6);
+        block.Children.Add(themeStatus);
+
+        var adm = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+        var admText = Text("Auto Dark Mode is also switching the theme, so the two will fight. Its other settings stay as they are.", 12, "Fg"); admText.TextWrapping = TextWrapping.Wrap; admText.Margin = new Thickness(0, 0, 0, 4);
+        adm.Children.Add(admText);
+        adm.Children.Add(new WrapPanel { Children = { SmallChip("Turn off Auto Dark Mode's switching", false, "Sets its automatic theme switching to off. It stays installed; turn it back on in its own window.", () =>
+        {
+            try { ThemeSwitch.StopAdmSwitching(); } catch (Exception ex) { Log.Write("theme: " + ex.Message); }
+        }) } });
+        admRow = adm;
+        block.Children.Add(adm);
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(58) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(124) });
+        int row = 0;
+        void Add(UIElement label, UIElement content, UIElement? right = null)
+        {
+            grid.RowDefinitions.Add(new RowDefinition());
+            Grid.SetRow(label, row); grid.Children.Add(label);
+            Grid.SetRow(content, row); Grid.SetColumn(content, 1); if (right == null) Grid.SetColumnSpan(content, 2); grid.Children.Add(content);
+            if (right != null) { Grid.SetRow(right, row); Grid.SetColumn(right, 2); grid.Children.Add(right); }
+            row++;
+        }
+        TextBlock L(string text, bool head = false)
+        {
+            var x = Text(text, head ? 12 : 13, head ? "Dim" : "Fg"); x.VerticalAlignment = VerticalAlignment.Center;
+            if (head) { x.FontWeight = FontWeights.SemiBold; x.Margin = new Thickness(0, 8, 0, 2); }
+            return x;
+        }
+        void Head(string text, bool on, Action<bool> set)
+        {
+            var h = L(text, true);
+            var tg = SmallChip(on ? "Included" : "Not changed", on, on ? "Click to leave this alone" : "Click to switch this too", () => { set(!on); Save(); });
+            tg.FontSize = 11; tg.Padding = new Thickness(8, 1, 8, 2); tg.Margin = new Thickness(0, 8, 0, 2); tg.HorizontalAlignment = HorizontalAlignment.Right;
+            Add(h, new Border(), tg);
+            Grid.SetColumnSpan(h, 2);
+        }
+        void Offset(string name, string after, int val, Action<int> set)
+        {
+            var value = Text("", 11, "Fg"); value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Right;
+            string Show(int v) => v == 0 ? $"at {after}" : $"{Math.Abs(v)} min {(v > 0 ? "after" : "before")} {after}";
+            value.Text = Show(val);
+            var sl = new Slider { Height = 26, Minimum = -60, Maximum = 120, TickFrequency = 5, SmallChange = 5, LargeChange = 15, Value = val };
+            System.Windows.Automation.AutomationProperties.SetName(sl, "Theme " + name);
+            sl.ValueChanged += (_, e) => { int v = (int)e.NewValue; value.Text = Show(v); set(v); s.Save(); };
+            sl.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => { if (s.ThemeOn) t.Repair(); UpdateTheme(); }));
+            Add(L(name), sl, value);
+        }
+        Offset("Dark", "sunset", s.DarkOffsetMin, v => s.DarkOffsetMin = v);
+        Offset("Light", "sunrise", s.LightOffsetMin, v => s.LightOffsetMin = v);
+
+        Head("Accent color", s.ThemeAccent, v => s.ThemeAccent = v);
+        UIElement Hex(string name, Func<string> get, Action<string> set)
+        {
+            var p = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 0, 2) };
+            var sw = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 8, 0), BorderBrush = Res("TrackBg"), BorderThickness = new Thickness(1) };
+            void Paint() { if (ThemeSwitch.ParseHex(get()) is uint c) sw.Background = new SolidColorBrush(Color.FromRgb((byte)(c >> 16), (byte)(c >> 8), (byte)c)); }
+            Paint();
+            var box = new TextBox { Text = get(), Width = 76, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg") };
+            System.Windows.Automation.AutomationProperties.SetName(box, name);
+            void Commit()
+            {
+                if (ThemeSwitch.ParseHex(box.Text) is uint c) { var v = $"#{c:X6}"; box.Text = v; if (v != get()) { set(v); Paint(); Save(); } box.BorderBrush = Res("TrackBg"); }
+                else box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+            }
+            box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Commit(); } };
+            box.LostKeyboardFocus += (_, _) => Commit();
+            p.Children.Add(sw); p.Children.Add(box);
+            return p;
+        }
+        Add(L("Day"), Hex("Day accent", () => s.AccentDay, v => s.AccentDay = v));
+        Add(L("Night"), Hex("Night accent", () => s.AccentNight, v => s.AccentNight = v));
+
+        Head("Wallpaper", s.ThemeWallpaper, v => s.ThemeWallpaper = v);
+        void Wall(string name, Func<string> get, Action<string> set)
+        {
+            var path = get();
+            var label = Text(path == "" ? "(not set)" : Path.GetFileName(path), 12, File.Exists(path) ? "Fg" : "Dim");
+            label.TextTrimming = TextTrimming.CharacterEllipsis; label.VerticalAlignment = VerticalAlignment.Center; label.ToolTip = path == "" ? null : path;
+            if (path != "" && !File.Exists(path)) label.Text += " (missing)";
+            var choose = SmallChip("Choose…", false, null, () =>
+            {
+                naming = true;
+                try
+                {
+                    var dlg = new OpenFileDialog { Title = $"{name} wallpaper", Filter = "Pictures|*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.jfif|All files|*.*" };
+                    if (Path.GetDirectoryName(path) is { Length: > 0 } dir && Directory.Exists(dir)) dlg.InitialDirectory = dir;
+                    if (dlg.ShowDialog(this) == true) { set(dlg.FileName); Save(); }
+                }
+                finally { naming = false; Activate(); }
+            });
+            choose.Margin = new Thickness(8, 2, 0, 2); choose.HorizontalAlignment = HorizontalAlignment.Right;
+            Add(L(name), label, choose);
+        }
+        var source = new WrapPanel { Margin = new Thickness(0, 2, 0, 0), Children = {
+            SmallChip("Painted", s.WallDaily && !s.WallOnline, "Paint a new light-and-blue day picture and a dark night picture every day, sized for each monitor", () => { s.WallDaily = true; s.WallOnline = false; Save(); }),
+            SmallChip("Photos & art", s.WallDaily && s.WallOnline, "A new photo or painting every day and night: featured photographs from Wikimedia Commons and public-domain paintings from the Cleveland Museum of Art, picked to be light and blue by day and dark and warm at night, cropped for each monitor", () => { s.WallDaily = true; s.WallOnline = true; Save(); }),
+            SmallChip("My pictures", !s.WallDaily, "Use two pictures you pick", () => { s.WallDaily = false; Save(); }) } };
+        Add(L("Source"), source);
+        if (s.WallDaily)
+        {
+            var from = Text(s.WallOnline ? "Downloaded from Wikimedia Commons and the Cleveland Museum of Art." : "Made on this PC, nothing is downloaded.", 11, "Dim");
+            from.TextWrapping = TextWrapping.Wrap;
+            Add(new Border(), from);
+        }
+        if (s.WallDaily)
+        {
+            var (dd, nd) = t.PreviewDates();
+            var thumbs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 4) };
+            bool missing = false;
+            foreach (var (dark, date, cap) in new[] { (false, dd, "Day"), (true, nd, "Night") })
+            {
+                var files = WallpaperMaker.Existing(date, dark, t.Reroll(date), s.WallOnline);
+                // the landscape monitor's picture shows best here
+                var f = files.FirstOrDefault(x => System.Text.RegularExpressions.Regex.Match(x, @"\((\d+)x(\d+)\)") is { Success: true } m && int.Parse(m.Groups[1].Value) > int.Parse(m.Groups[2].Value)) ?? files.FirstOrDefault();
+                var box = new Border { Width = 124, Height = 70, CornerRadius = new CornerRadius(6), Background = Res("ChipBg"), ClipToBounds = true };
+                if (f != null)
+                {
+                    try
+                    {
+                        var bi = new BitmapImage(); bi.BeginInit(); bi.UriSource = new Uri(f); bi.DecodePixelWidth = 248; bi.CacheOption = BitmapCacheOption.OnLoad; bi.EndInit(); bi.Freeze();
+                        box.Background = new ImageBrush(bi) { Stretch = Stretch.UniformToFill };
+                        box.ToolTip = string.Join("\n", files.Select(Path.GetFileName));
+                        box.Cursor = Cursors.Hand;
+                        box.MouseLeftButtonUp += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(f) { UseShellExecute = true });
+                    }
+                    catch (Exception ex) { Log.Write("wallpaper preview: " + ex.Message); }
+                }
+                else { missing = true; box.Child = new TextBlock { Text = s.WallOnline ? "Finding…" : "Painting…", FontSize = 11, Foreground = Res("Dim"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }; }
+                var credit = f != null && f.EndsWith(".jpg") ? OnlineWallpaper.CreditFor(f) : null;
+                var capText = Text($"{cap} · {(credit != null ? credit.Title : f == null ? (s.WallOnline ? "finding a picture" : "painting") : f.EndsWith(".jpg") ? "photo" : WallpaperMaker.Style(date, t.Reroll(date)))}", 11, "Dim");
+                if (s.WallOnline && f != null && !f.EndsWith(".jpg"))
+                {
+                    capText.Text = $"{cap} · painted for now";
+                    capText.ToolTip = "No picture could be had for this screen, so one was painted on this PC instead.";
+                }
+                capText.Margin = new Thickness(0, 3, 0, 0); capText.Width = 124; capText.TextTrimming = TextTrimming.CharacterEllipsis;
+                if (credit != null)
+                {
+                    capText.ToolTip = $"{credit.Title}\n{credit.By}\nClick to open its page";
+                    box.ToolTip = $"{credit.Title}\n{credit.By}";
+                    if (credit.Page != "")
+                    {
+                        capText.Cursor = Cursors.Hand; capText.TextDecorations = TextDecorations.Underline;
+                        capText.MouseLeftButtonUp += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(credit.Page) { UseShellExecute = true });
+                    }
+                }
+                thumbs.Children.Add(new StackPanel { Margin = new Thickness(0, 0, 8, 0), Children = { box, capText } });
+            }
+            if (missing && !paintRequested) { paintRequested = true; t.PaintAhead(() => { paintRequested = false; Rebuild(); }, Rebuild); }
+            Add(new Border(), thumbs);
+            var acts = new WrapPanel { Children = {
+                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Paint a different day and night picture for today", () => t.NewPair()),
+                SmallChip("Open folder", false, WallpaperMaker.Folder, () => { System.IO.Directory.CreateDirectory(WallpaperMaker.Folder); System.Diagnostics.Process.Start("explorer.exe", WallpaperMaker.Folder); }) } };
+            Add(new Border(), acts);
+        }
+        else
+        {
+            Wall("Day", () => s.WallDay, v => s.WallDay = v);
+            Wall("Night", () => s.WallNight, v => s.WallNight = v);
+        }
+
+        Head("Mouse pointer", s.ThemePointer, v => s.ThemePointer = v);
+        var schemes = ThemeSwitch.PointerSchemes();
+        void Pointer(string name, Func<string> get, Action<string> set)
+        {
+            var wrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+            var choices = new List<(string Label, string Scheme)> { ("Normal", ThemeSwitch.DefaultPointer), ("Inverted", "Windows Inverted"), ("Black", "Windows Black") };
+            if (!choices.Any(c => c.Scheme == get())) choices.Add((get(), get()));
+            foreach (var (lab, sch) in choices.Where(c => schemes.Contains(c.Scheme)))
+            {
+                var b = SmallChip(lab, get() == sch, sch, () => { set(sch); Save(); });
+                b.Margin = new Thickness(0, 0, 6, 4);
+                wrap.Children.Add(b);
+            }
+            Add(L(name), wrap);
+        }
+        Pointer("Day", () => s.PointerDay, v => s.PointerDay = v);
+        Pointer("Night", () => s.PointerNight, v => s.PointerNight = v);
+        block.Children.Add(grid);
+        UpdateTheme();
+        return block;
+    }
+
+    TextBlock? nightStatus;
+
+    string NightStateText()
+    {
+        var s = app.Settings;
+        return !s.NightOn ? "Off" : app.Night.CurrentK >= NightColor.Day ? "On" : $"{app.Night.CurrentK}K";
+    }
+
+    string NightStatusText(List<MonitorWorker> ws)
+    {
+        var s = app.Settings;
+        var lines = new List<string>();
+        if (s.Latitude == null) lines.Add("Set a location to follow the sun.");
+        else
+        {
+            static string T(DateTime? t) => t?.ToString("t") ?? "–";
+            lines.Add($"Now {app.Night.CurrentK}K · sunset {T(app.Night.Next(true))} · sunrise {T(app.Night.Next(false))}");
+        }
+        if (s.NightOn && NightColor.FluxRunning) lines.Add("f.lux is also running, so the screens get tinted twice. Quit f.lux.");
+        foreach (var w in ws.Where(w => w.TintBlocked && !s.NightOnGpu(w.Key))) lines.Add($"{w.Name}: only tints in its Custom color preset.");
+        if (s.NightOn && ws.Any(w => s.NightOnGpu(w.Key)) && HdrState.Screens() is { Count: > 0 } hdr)
+            foreach (var f in Ddc.Enumerate().Where(f => hdr.Contains(f.Device) && s.NightOnGpu(f.Key)))
+                lines.Add($"{f.Name}: HDR is on, so Windows ignores night color here. Turn HDR off" + (app.Workers.TryGetValue(f.Key, out var hw) && !hw.NoContrast ? ", or pick Monitor above." : "."));
+        if (s.NightOn && NightColor.Multipliers(app.Night.CurrentK).B < .02)
+            lines.Add($"At {app.Night.CurrentK}K blue is fully off, so the Blue sliders have nothing left to change. Set it to about 2300K or higher to keep some blue.");
+        return string.Join("\n", lines);
+    }
+
+    public void UpdateNight()
+    {
+        if (nightState != null) nightState.Text = NightStateText();
+        if (nightStatus != null) nightStatus.Text = NightStatusText(app.Workers.Values.ToList());
+    }
+
+    FrameworkElement NightBlock(List<MonitorWorker> ws)
+    {
+        var s = app.Settings;
+        var block = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+
+        var onOff = new WrapPanel();
+        foreach (var (label, on) in new[] { ("On", true), ("Off", false) })
+        {
+            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6);
+            if (s.NightOn == on) Selected(b);
+            b.Click += (_, _) =>
+            {
+                s.NightOn = on; s.Save();
+                if (!on) app.Night.Release();
+                app.Night.Update(force: true);
+                Rebuild();
+            };
+            onOff.Children.Add(b);
+        }
+        block.Children.Add(onOff);
+
+        foreach (var w in ws)
+        {
+            var mrow = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
+            var name = Text(w.Name, 12, "Fg"); name.Width = 112; name.VerticalAlignment = VerticalAlignment.Center;
+            mrow.Children.Add(name);
+            foreach (var (label, gpu, tip) in new[] {
+                ("Monitor", false, "Lowers the monitor's own red/green/blue levels"),
+                ("Graphics card", true, "Changes the graphics card's color table, like f.lux. Works on any monitor." ) })
+            {
+                bool only = w.Software || Ddc.IsLaptop(w.Key), usesGpu = only || s.NightOnGpu(w.Key);   // as NightColor.Apply does it
+                if (!gpu && (only || w.NoContrast && usesGpu)) continue;   // no color levels of its own
+                var b = Chip(label); b.FontSize = 11; b.Padding = new Thickness(8, 2, 8, 2); b.Margin = new Thickness(0, 0, 6, 4); b.ToolTip = tip;
+                if (usesGpu == gpu) Selected(b);
+                b.Click += (_, _) =>
+                {
+                    s.NightMonitor.Remove(w.Key); if (!gpu) s.NightMonitor.Add(w.Key); s.Save();
+                    app.Night.Update(force: true); Rebuild();
+                };
+                mrow.Children.Add(b);
+                if (only) { var o = Text("only option here", 11, "Dim"); o.VerticalAlignment = VerticalAlignment.Center; o.Margin = new Thickness(0, 0, 0, 4); o.ToolTip = "This screen has no color levels of its own to change"; mrow.Children.Add(o); }
+            }
+            block.Children.Add(mrow);
+        }
+        if (ws.Any(w => !w.NoContrast))
+        {
+            var ways = Text("Monitor lowers its own red, green and blue. Graphics card tints the picture before it's sent.", 11, "Dim");
+            ways.TextWrapping = TextWrapping.Wrap; ways.Margin = new Thickness(0, 0, 0, 6);
+            block.Children.Add(ways);
+        }
+
+        nightStatus = Text(NightStatusText(ws), 12, "Dim"); nightStatus.TextWrapping = TextWrapping.Wrap; nightStatus.Margin = new Thickness(0, 0, 0, 6);
+        block.Children.Add(nightStatus);
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
+        int row = 0;
+        void TempRow(string name, string tip, Func<int> get, Action<int> set)
+        {
+            grid.RowDefinitions.Add(new RowDefinition());
+            var label = Text(name, 13, "Fg"); label.VerticalAlignment = VerticalAlignment.Center; label.ToolTip = tip;
+            var value = Text($"{get()}K", 13, "Fg"); value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Right;
+            var sl = new Slider { Height = 26, Minimum = NightColor.MinK, Maximum = NightColor.Day, TickFrequency = 100, SmallChange = 100, LargeChange = 500, Value = get() };
+            sl.Resources["Accent"] = new SolidColorBrush(Color.FromRgb(0xF0, 0x9A, 0x3E));
+            System.Windows.Automation.AutomationProperties.SetName(sl, $"Night {name}");
+            sl.ValueChanged += (_, e) =>
+            {
+                int k = (int)Math.Round(e.NewValue / 100) * 100;
+                value.Text = $"{k}K"; set(k); s.Save();
+                if (s.NightOn) app.Night.Preview(k);   // show it for a few seconds, then back to the schedule
+            };
+            Grid.SetRow(label, row); Grid.SetRow(sl, row); Grid.SetRow(value, row);
+            Grid.SetColumn(sl, 1); Grid.SetColumn(value, 2);
+            grid.Children.Add(label); grid.Children.Add(sl); grid.Children.Add(value);
+            row++;
+        }
+        TempRow("Evening", "From sunset", () => s.EveningK, v => s.EveningK = v);
+        TempRow("Late", "From bedtime until wake time", () => s.LateK, v => s.LateK = v);
+        block.Children.Add(grid);
+
+        TextBox Box(string text, double width, string name, Func<string, bool> apply)
+        {
+            var box = new TextBox { Text = text, Width = width, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(6, 0, 6, 0), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
+            System.Windows.Automation.AutomationProperties.SetName(box, name);
+            void Commit()
+            {
+                if (apply(box.Text)) { s.Save(); app.Night.Update(force: true); box.BorderBrush = Res("TrackBg"); UpdateNight(); }
+                else box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+            }
+            box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Commit(); } };
+            box.LostKeyboardFocus += (_, _) => Commit();
+            return box;
+        }
+        static string Hm(int m) => $"{m / 60:00}:{m % 60:00}";
+        static bool ParseTime(string t, Action<int> set)
+        {
+            if (!TimeSpan.TryParse(t.Trim(), out var ts) || ts < TimeSpan.Zero || ts >= TimeSpan.FromDays(1)) return false;
+            set((int)ts.TotalMinutes); return true;
+        }
+
+        var times = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        times.Children.Add(Text("Late from", 12, "Dim"));
+        times.Children.Add(Box(Hm(s.BedtimeMin), 52, "Bedtime", t => ParseTime(t, v => s.BedtimeMin = v)));
+        times.Children.Add(Text("to", 12, "Dim"));
+        times.Children.Add(Box(Hm(s.WakeMin), 52, "Wake time", t => ParseTime(t, v => s.WakeMin = v)));
+        foreach (var c in times.Children.OfType<TextBlock>()) c.VerticalAlignment = VerticalAlignment.Center;
+        block.Children.Add(times);
+
+        var loc = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var lt = Text("Location", 12, "Dim"); lt.VerticalAlignment = VerticalAlignment.Center;
+        loc.Children.Add(lt);
+        string LocHint() => (s.ZipNear != "" ? $"Not listed, using nearby {s.ZipNear}" : s.Zip == "" && s.Latitude != null ? "Using this PC's location" : "ZIP code") + " · stays on this PC";
+        var hint = Text(LocHint(), 11, "Dim"); hint.ToolTip = "Looked up in a list inside the app and only used for sunrise and sunset. It's never sent anywhere."; hint.VerticalAlignment = VerticalAlignment.Center;
+        loc.Children.Add(Box(s.Zip, 60, "ZIP code", t =>
+        {
+            if (t.Trim() == s.Zip) return true;   // also runs when the box only loses focus
+            if (!ZipCodes.TryFind(t, out var zip, out var a, out var o, out var near)) return false;
+            bool first = s.Latitude == null;
+            s.Zip = zip; s.ZipNear = near; s.Latitude = a; s.Longitude = o;
+            Dispatcher.BeginInvoke(() => { hint.Text = LocHint(); app.Auto.Update(); app.Theme.Repair(); if (first) Rebuild(); });
+            return true;
+        }));
+        loc.Children.Add(hint);
+        block.Children.Add(loc);
+        return block;
+    }
+
+    FrameworkElement PictureSection(List<MonitorWorker> ws)
+    {
+        var p = new StackPanel();
+        var own = ws.Where(w => !w.Software && !Ddc.IsLaptop(w.Key)).ToList();
+        void Note(string t) { var x = Text(t, 11, "Dim"); x.TextWrapping = TextWrapping.Wrap; x.Margin = new Thickness(0, 0, 0, 6); p.Children.Add(x); }
+        if (own.Count > 0) Note("The monitor's own settings, not the graphics card's.");
+        foreach (var w in own) p.Children.Add(PictureBlock(w));
+        foreach (var w in ws.Except(own)) Note($"{w.Name}: no contrast or color controls.");
+        return p;
+    }
+
+    FrameworkElement PictureBlock(MonitorWorker w)
+    {
+        var title = Text(w.Name, 12, "Dim"); title.FontWeight = FontWeights.SemiBold; title.VerticalAlignment = VerticalAlignment.Center;
+        var revert = Chip("Revert"); revert.FontSize = 11; revert.Padding = new Thickness(8, 1, 8, 2); revert.Margin = new Thickness(0);
+        revert.ToolTip = "Back to how this monitor was when Brightness Panel started";
+        revert.Visibility = Visibility.Hidden;
+        revert.Click += (_, _) => w.RevertPicture();
+        reverts[w.Key] = revert;
+        DockPanel.SetDock(revert, Dock.Right);
+        var block = new StackPanel { Margin = new Thickness(0, 2, 0, 8), Children = { new DockPanel { Margin = new Thickness(0, 0, 0, 2), Children = { revert, title } } } };
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        int row = 0;
+        foreach (var (code, name) in MonitorWorker.PictureCodes)
+        {
+            grid.RowDefinitions.Add(new RowDefinition());
+            var label = Text(name, 13, "Fg"); label.VerticalAlignment = VerticalAlignment.Center;
+            var value = Text("–", 13, "Fg"); value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Right;
+            var s = new Slider { Height = 26, IsEnabled = false };
+            var tint = code switch { 0x16 => "#E5484D", 0x18 => "#30A46C", 0x1A => "#3E83F8", _ => null };
+            if (tint != null) s.Resources["Accent"] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(tint));
+            System.Windows.Automation.AutomationProperties.SetName(s, $"{w.Name} {name}");
+            s.ValueChanged += (_, e) =>
+            {
+                if (syncing) return;
+                int v = (int)Math.Round(e.NewValue);
+                value.Text = v.ToString();
+                w.SetPicture(code, v);
+            };
+            s.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => dragging = 1));
+            s.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => { dragging = 0; UpdateRow(w); }));
+            Grid.SetRow(label, row); Grid.SetRow(s, row); Grid.SetRow(value, row);
+            Grid.SetColumn(s, 1); Grid.SetColumn(value, 2);
+            grid.Children.Add(label); grid.Children.Add(s); grid.Children.Add(value);
+            pics[(w.Key, code)] = (s, value);
+            row++;
+        }
+        if (w.ColorPresets is { } table)
+        {
+            var wrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 4) };
+            var list = new List<(Button, int)>();
+            foreach (var (pname, write, read) in table)
+            {
+                var b = Chip(pname); b.FontSize = 12; b.Padding = new Thickness(9, 3, 9, 3); b.Margin = new Thickness(0, 0, 6, 6);
+                b.ToolTip = pname == MonitorWorker.CustomPreset ? "The monitor's user color mode: Red/Green/Blue only take effect here" : $"Monitor color preset (sends {write}, reads back {read})";
+                b.Click += (_, _) => w.SetColorPreset(write);
+                wrap.Children.Add(b); list.Add((b, read));
+            }
+            presetChips[w.Key] = list;
+            block.Children.Add(wrap);
+        }
+        block.Children.Add(grid);
+        return block;
+    }
+
+    void Put(Row r, int v) { syncing = true; r.Slider.Value = v; r.Percent.Text = Label(v); syncing = false; }
+    static string Label(int v) => v < 0 ? $"Dim {-v}" : v + "%";
+
+    Row MakeRow(string name, Action<int> set, bool overlayMark = false)
+    {
+        // Where Auto goes from contrast to overlay. The thumb's middle stops 12 px from either end.
+        var mark = new Grid { Margin = new Thickness(12, 0, 12, 0), IsHitTestVisible = false, Visibility = overlayMark ? Visibility.Visible : Visibility.Collapsed };
+        mark.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100 + ControlInfo.AutoOverlayFrom, GridUnitType.Star) });
+        mark.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100 - ControlInfo.AutoOverlayFrom, GridUnitType.Star) });
+        mark.Children.Add(new Border { Width = 2, Height = 11, CornerRadius = new CornerRadius(1), Background = Res("Dim"), Opacity = .6, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, -1, 0) });
+        var r = new Row { Slider = new Slider { Minimum = -100 }, Percent = Text("–", 14, "Fg"), Status = Text("", 12, "Dim") };
+        var title = Text(name, 14, "Fg"); title.FontWeight = FontWeights.SemiBold;
+        r.Status.Margin = new Thickness(10, 2, 0, 0);
+        var left = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent, Children = { title, r.Status } };
+        DockPanel.SetDock(r.Percent, Dock.Right);
+        var head = new DockPanel { Children = { r.Percent, left } };
+        var panel = new StackPanel { Background = Brushes.Transparent, Margin = new Thickness(0, 0, 0, 8), Children = { head, new Grid { Children = { new Border { Width = 2, Height = 14, CornerRadius = new CornerRadius(1), Background = Res("Dim"), Opacity = .6, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }, mark, r.Slider } } } };
+        System.Windows.Automation.AutomationProperties.SetName(r.Slider, name + " brightness");
+        r.Slider.ValueChanged += (_, e) =>
+        {
+            if (syncing) return;
+            int v = (int)Math.Round(e.NewValue);
+            r.Percent.Text = Label(v);
+            set(v);
+        };
+        r.Slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => dragging = 1));
+        r.Slider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => dragging = 0));
+        r.Root = panel;
+        return r;
+    }
+
+    Button Chip(string s) => new() { Content = s, Style = (Style)app.FindResource("Chip") };
+    static TextBlock Text(string s, double size, string brush)
+    {
+        var t = new TextBlock { Text = s, FontSize = size };
+        t.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        return t;
+    }
+    Brush Res(string k) => (Brush)app.FindResource(k);
+
+    /// <returns>True when light/dark changed since last time.</returns>
+    bool ApplyTheme()
+    {
+        bool light = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0) is int v && v == 1;
+        void B(string k, string l, string d) => app.Resources[k] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(light ? l : d));
+        B("Bg", "#EEEFF2", "#1B1C1F"); B("Card", "#FBFBFC", "#26272B"); B("CardEdge", "#E0E1E6", "#303136");
+        B("Fg", "#1B1B1F", "#F2F2F4"); B("Dim", "#5F6068", "#A3A5AD");
+        B("TrackBg", "#CBCCD2", "#4A4C53"); B("ThumbRing", "#FFFFFF", "#4A4C53"); B("ChipBg", "#E8E9ED", "#34363B"); B("ChipHover", "#DCDDE3", "#404248");
+        // The Settings accent (stored as ABGR). The window-frame color can lag behind it after a theme switch.
+        var accent = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentColorMenu", null) is int abgr
+            ? Color.FromRgb((byte)abgr, (byte)(abgr >> 8), (byte)(abgr >> 16))
+            : SystemParameters.WindowGlassColor;
+        accent.A = 255;
+        if (!light) accent = Lighten(accent);
+        app.Resources["Accent"] = new SolidColorBrush(accent);
+        // Text on the accent: whichever of black/white reads better.
+        double lum = (.299 * accent.R + .587 * accent.G + .114 * accent.B) / 255;
+        app.Resources["OnAccent"] = new SolidColorBrush(lum > .6 ? Color.FromRgb(0x1B, 0x1B, 0x1F) : Colors.White);
+        SetResourceReference(BackgroundProperty, "Bg");
+        bool changed = lightTheme != null && lightTheme != light;
+        lightTheme = light;
+        return changed;
+    }
+    static Color Lighten(Color c) => Color.FromRgb((byte)(c.R + (255 - c.R) * .4), (byte)(c.G + (255 - c.G) * .4), (byte)(c.B + (255 - c.B) * .4));
+
+    public void SavePng(string path)
+    {
+        ShowActivated = false; Left = -5000; Top = -5000; Show(); scroll.MaxHeight = double.PositiveInfinity; UpdateLayout();
+        double w = body.ActualWidth + body.Margin.Left + body.Margin.Right, h = body.ActualHeight + body.Margin.Top + body.Margin.Bottom;
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            dc.DrawRectangle(Background, null, new Rect(0, 0, w, h));
+            dc.DrawRectangle(new VisualBrush(body) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,
+                new Rect(body.Margin.Left, body.Margin.Top, body.ActualWidth, body.ActualHeight));
+        }
+        var bmp = new RenderTargetBitmap((int)(w * 2), (int)(h * 2), 192, 192, PixelFormats.Pbgra32);
+        bmp.Render(dv);
+        var enc = new PngBitmapEncoder(); enc.Frames.Add(BitmapFrame.Create(bmp));
+        using var fs = File.Create(path); enc.Save(fs);
+    }
+
+    [DllImport("user32")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("dwmapi")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+    [DllImport("user32", SetLastError = true)] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
+}
