@@ -55,10 +55,10 @@ sealed partial class Painter
             }
             case "Dunes":
             {
-                double w = Fbm(px_ * .7, pz * .7, ns + 3, 3) * 2.4, q = pz * 1.1 + px_ * (rough < .5 ? -1 : 1) * (.7 + rough) + w, f = q - Math.Floor(q);
+                double w = Fbm(px_ * .55, pz * .55, ns + 3, 2) * 1.9, q = pz * 1.1 + px_ * (rough < .5 ? -1 : 1) * (.7 + rough) + w, f = q - Math.Floor(q);
                 double crest = f < .72 ? Smooth(0, .74, f) : 1 - (f - .72) / .28; crest = crest * .88 + .12 * Math.Sin(f * Math.PI);   // long windward side, steep slip face
-                double size = .35 + .9 * Fbm(px_ * .8 + 7, pz * .8, ns + 5, 3);
-                return amp * crest * size + amp * 1.1 * Fbm(px_ * .35, pz * .35, ns + 6, 3) * (.5 + .5 * Smooth(3, 14, z));
+                double size = .35 + .9 * Fbm(px_ * .7 + 7, pz * .7, ns + 5, 2);
+                return amp * crest * size * Smooth(60, 14, z) + amp * 1.1 * Fbm(px_ * .35, pz * .35, ns + 6, 3) * (.5 + .5 * Smooth(3, 14, z));
             }
             case "Canyon":
             {
@@ -118,11 +118,18 @@ sealed partial class Painter
         var zs = new double[steps]; for (int i = 0; i < steps; i++) zs[i] = Near * Math.Exp(i * .0055);
         Parallel.For(0, W, x =>
         {
-            double dx = (x + .5 - W / 2.0) / F, best = H, bestR = H, py = 1e9, pz = Near, pr = 1e9; bool wet = refl.Length > 0;
+            double dx = (x + .5 - W / 2.0) / F, best = H, bestR = H, py = 1e9, pz = Near, pr = 1e9; bool wet = refl.Length > 0, rising = false;
             for (int i = 0; i < steps; i++)
             {
                 double z = zs[i], h0 = Height(dx * z, z, z > 25 ? 7 : 9), h = Math.Max(h0, waterLevel), y = Yh + (camH - h) / z * F;
-                if (y < best) { Fill(x, y, best, py, y, pz, z); best = y; }
+                if (y < best) { Fill(x, y, best, py, y, pz, z); best = y; rising = true; }
+                else if (rising)
+                {   // just went over a crest: find its very top, or edges come out jagged
+                    rising = false; double a = i > 1 ? zs[i - 2] : pz, b = z, top_ = best, at = pz;
+                    for (int q = 0; q < 9; q++) { double m1 = a + (b - a) / 3, m2 = b - (b - a) / 3, y1 = At(m1), y2 = At(m2); if (y1 < y2) { b = m2; if (y1 < top_) { top_ = y1; at = m1; } } else { a = m1; if (y2 < top_) { top_ = y2; at = m2; } } }
+                    if (top_ < best) { Fill(x, top_, best, best, top_, pz, at); best = top_; }
+                    double At(double zz) => Yh + (camH - Math.Max(Height(dx * zz, zz, z > 25 ? 7 : 9), waterLevel)) / zz * F;
+                }
                 if (wet)
                 {
                     // the same ground seen from under the water: what the water mirrors
@@ -189,7 +196,7 @@ sealed partial class Painter
     {
         double dirX = (x + .5 - W / 2.0) / F, h = camH - (y + .5 - Yh) / F * z;   // where the line of sight is, which on a cliff is smoother than asking the ground
         if (h > waterLevel + .012 && waterLevel > -9) for (int i = 0; i < 10 && Height(dirX * z, z, 9) <= waterLevel; i++) z *= 1.0012;   // just short of a cliff
-        double wx = dirX * z; if (waterLevel > -9 && h <= waterLevel + .012) h = Height(wx, z, 9);
+        double wx = dirX * z; if (waterLevel > -9 && h <= waterLevel + .012) h = Height(wx, z, 9); else if (style is "Dunes" or "Far world" or "Sea of clouds") h = Math.Min(h, Height(wx, z, 9) + .002);   // at the very edge of a crest the line of sight is above it
         if (h <= waterLevel) { if (z == z1[y * W + x]) wet[y * W + x] = true; return C.Lerp(water, Haze(x), FogAt(z, 0)); }   // painted over later, but edges keep a bit of this
         double e = style == "Sea of clouds" ? .02 + z * .002 : .003 + z * .0013;
         double nx = Height(wx - e, z, 9) - Height(wx + e, z, 9), nz = Height(wx, z - e, 9) - Height(wx, z + e, 9), ny = 2 * e, nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
@@ -197,6 +204,8 @@ sealed partial class Painter
         double sh = 1, t = .07 + z * .004;
         for (int i = 0; i < 13; i++) { double hh = Height(wx + lx * t, z + lz * t, 5); sh = Math.Min(sh, .5 + 7 * (h + ly * t + .03 - hh) / t); if (sh <= 0) { sh = 0; break; } t *= 1.42; }
         double dif = Math.Max(0, nx * lx + ny * ly + nz * lz) * sh, amb = .5 + .5 * ny, lit = Math.Clamp(dif * 1.15 + amb * (style == "Dunes" ? .26 : .10), 0, 1);
+        double around = .05 + z * .018, ao = Math.Clamp(1.06 - ((Height(wx - around, z, 6) + Height(wx + around, z, 6) + Height(wx, z - around, 6) + Height(wx, z + around, 6)) * .25 - h) / around * (style == "Sea of clouds" ? .5 : 1.25), .38, 1);   // hollows get less of the sky
+        double over = clouds >= 2 && style != "Sea of clouds" ? 1 - .62 * Smooth(.50, .62, Fbm((wx + xOff) * .22 + 3, z * .16, ns + 66, 3)) : 1; dif *= over; lit = Math.Clamp(dif * 1.15 + amb * (style == "Dunes" ? .26 : .13) * ao, 0, 1);   // shadows of the clouds
         if (dark) lit = Math.Pow(lit, 1.7) * (.55 + .45 * Smooth(H * 1.05, Yh, y));   // moonlight: deep shade, and darker underfoot
         double X = wx + xOff; C c;
         switch (style)
@@ -205,14 +214,14 @@ sealed partial class Painter
             {
                 double rip = Math.Sin((z * 34 + X * 9 + Fbm(X * 2, z * 2, ns + 75, 3) * 9) * 2.2) * Smooth(5, 1.2, z) * .05;
                 c = C.Lerp(sandShade, sandLit, Math.Clamp(lit * 1.1 + rip, 0, 1));
-                c = c * (1 + (Hash(x, y, ns) - .5) * .05 * Smooth(6, 1, z));
+                c = c * (1 + (Hash(x, y, ns) - .5) * .06 * Smooth(6, 1, z)) * (.93 + .14 * Fbm(X * 1.7, z * 1.7, ns + 74, 4)); if (!dark) c = C.Lerp(c, new(c.R, c.G * .955, c.B * .89), .8 * lit);
                 break;
             }
             case "Canyon":
             {
-                double s = Fbm(h * 9 + .25 * Fbm(X * .8, z * .8, ns + 76, 3), 3, ns + 77, 3), flat = Smooth(.75, .95, ny);
-                var a = C.Lerp(rockShade, sandShade, .4); var b = C.Lerp(rockLit, sandLit, s > .5 ? .9 : .2);
-                c = C.Lerp(a, b, lit) * (1 + (s - .5) * .9 * (1 - flat));
+                double bed = h + .035 * Fbm(X * .8, z * .8, ns + 76, 3), s = .55 * Fbm(bed * 9, 3, ns + 77, 3) + .45 * Fbm(bed * 46 + .4 * Fbm(X * 5, z * 5, ns + 75, 2), 7, ns + 74, 3), flat = Smooth(.75, .95, ny), grit = Fbm(X * 7 + h * 5, z * 7 + h * 16, ns + 73, 4);
+                var a = C.Lerp(rockShade, sandShade, .4); var b = C.Lerp(rockLit, dark ? sandLit : C.Lerp(sandLit, new(1, .90, .82), .55), Mix(.4, Smooth(.44, .56, s), Smooth(.9, .55, ny)));
+                c = C.Lerp(a, b, lit * .94) * (1 + (s - .5) * Mix(.16, 1.05, Smooth(.86, .5, ny)) * (1 - flat)) * (.82 + .36 * grit);
                 double bush = Smooth(.60, .66, Fbm(X * 9, z * 9, ns + 78, 4)) * flat * .55; c = C.Lerp(c, veg * (dark ? 1 : .6 + .6 * lit), bush);
                 break;
             }
@@ -225,28 +234,33 @@ sealed partial class Painter
             }
             case "Far world":
             {
-                double st = Fbm(X * 2.5, z * 2.5, ns + 77, 5);
+                double st = .6 * Fbm(X * 2.5, z * 2.5, ns + 77, 5) + .4 * Fbm(X * 16, z * 16 + h * 20, ns + 76, 4);
                 c = C.Lerp(C.Lerp(rockShade, sandShade, .5), C.Lerp(rockLit, sandLit, .3 + .7 * st), lit) * (.86 + .28 * st);
                 break;
             }
             default:
             {
                 double tx = Fbm(X * 3, z * 3 + h * 4, ns + 77, 5);
-                c = C.Lerp(rockShade, rockLit, lit) * (.80 + .40 * tx);
+                double beds = Fbm(h * 13 + tx * 1.4 + X * .12, 5, ns + 72, 4), crack = 1 - .13 * Smooth(.05, .0, Math.Abs(Fbm(X * 6 + h * 3, z * 6 - h * 5, ns + 71, 4) - .5)) * Smooth(14, 4, z);
+                c = C.Lerp(rockShade, C.Lerp(rockLit, dark ? sandLit : new(.96, .90, .86), .45 * beds), lit) * (.78 + .32 * tx + .13 * beds) * crack;
                 if (treeLine > 0)
                 {
                     double g = Smooth(treeLine + .25, treeLine - .2, h + (tx - .5) * .7) * Smooth(.45, .8, ny);
-                    var gc = C.Lerp(veg * (dark ? .8 : .85), C.Lerp(veg, rockLit, dark ? .35 : .42), lit) * (.82 + .36 * Fbm(X * 14, z * 14, ns + 79, 3));
+                    double lush = Fbm(X * .8, z * .8, ns + 78, 3); var vg = dark ? veg : C.Lerp(veg, C.Lerp(new(.42, .62, .40), new(.66, .72, .46), lush), .42);
+                    var gc = C.Lerp(vg * (dark ? .8 : .85), C.Lerp(vg, dark ? rockLit : C.Lerp(rockLit, new(.94, .98, .76), .6), dark ? .35 : .40), lit) * (.82 + .36 * Fbm(X * 14, z * 14, ns + 79, 3));
                     c = C.Lerp(c, gc, g);
                 }
                 double sn = Smooth(snowLine - .22, snowLine + .22, h + (tx - .5) * 1.1) * Smooth(.38, .62, ny + (tx - .5) * .3);
                 if (style != "Islands" && winter > .72) sn = Math.Max(sn, Smooth(.55, .85, ny) * Smooth(.72, .9, winter) * Smooth(.35, .55, tx + .1));   // snow on the ground
-                c = C.Lerp(c, C.Lerp(snowShade, snowLit, Math.Clamp(lit * 1.2, 0, 1)), sn);
+                double drift = Fbm(X * 5 + z * 2, z * 16, ns + 70, 4), glint = z < 3 && Hash(x, y, ns + 69) > .9975 ? .35 * Smooth(3, .8, z) * lit : 0;
+                c = C.Lerp(c, C.Lerp(snowShade, snowLit, Math.Clamp(lit * 1.2 - (drift - .45) * .28 * Smooth(9, 1, z), 0, 1)) + white * glint, sn);
                 if (waterLevel > -9) c = C.Lerp(c, dark ? rockShade : snowLit, Smooth(.035, .005, h) * (dark ? .6 : .75));   // foam or wet shore
                 break;
             }
         }
-        return C.Lerp(c, Haze(x), FogAt(z, h));
+        c = dark ? c * (.55 + .45 * ao) : new C(c.R * Mix(.86, 1.035, Math.Min(1, dif)), c.G * Mix(.92, 1.01, Math.Min(1, dif)), c.B * Mix(1, .965, Math.Min(1, dif))) * (.70 + .30 * ao);   // sunlight is warm, shade takes the color of the sky
+        double fog = FogAt(z, h); if (lowMist > 0 && z > 1.2) fog = 1 - (1 - fog) * (1 - Math.Clamp(lowMist * 1.5 * Smooth(.46, .68, Fbm(X * .55, z * .8, ns + 95, 4)) * Math.Exp(-Math.Max(0, h - Math.Max(waterLevel, 0)) * 4.5) * Smooth(1.2, 4, z), 0, .8));   // mist lying in the hollows
+        return C.Lerp(c, Haze(x), fog);
     }
 
     // ---------------- trees ----------------
@@ -269,72 +283,6 @@ sealed partial class Painter
         return best;
     }
 
-    void Trees()
-    {
-        if (treeLine <= 0) return;
-        var r = new Random(ns + monitor); var list = new List<(double X, double Y, double Z, double H, double Lit, double J, double J2)>();
-        int tries = (int)(W * (long)H / 130 * treeAmount);
-        for (int i = 0; i < tries; i++)
-        {
-            int x = r.Next(W), y = r.Next((int)(Yh * .6), H); double a = r.NextDouble(), b = r.NextDouble(), j = r.NextDouble(); int k = y * W + x; double z = z1[k];
-            if (z < .6 || z > 16) continue;
-            double wx = (x + .5 - W / 2.0) / F * z, h = Height(wx, z, 8), X = wx + xOff;
-            if (h < waterLevel + .02 || h > treeLine) continue;
-            double e = .03, sx = (Height(wx - e, z, 7) - Height(wx + e, z, 7)) / (2 * e), sz = (Height(wx, z - e, 7) - Height(wx, z + e, 7)) / (2 * e);
-            if (sx * sx + sz * sz > 1.4) continue;
-            if (Fbm(X * .9, z * .9, ns + 90, 3) < .60 - .22 * treeAmount + a * .08) continue;
-            // near ones cover many pixels, so keep fewer of them
-            if (b > Math.Min(1, z * z / 10)) continue;
-            double nl = 1 / Math.Sqrt(1 + sx * sx + sz * sz), lit = Math.Clamp((sx * lx + ly + sz * lz) * nl, 0, 1);
-            list.Add((x, y, z, (treeKind == 1 ? .062 : .085) * (.6 + .8 * j) / z * F, lit, a, b));
-        }
-        list.Sort((p, q) => q.Z.CompareTo(p.Z));
-        bool autumn = !dark && winter > .25 && winter < .75 && Math.Abs(date.Month - 10) <= 1;
-        Draw(g =>
-        {
-            foreach (var t in list)
-            {
-                if (t.H < 2) continue;
-                double fog = FogAt(t.Z, .3); var haze = Haze(t.X);
-                var baseC = veg * (.75 + .5 * t.J);
-                if (autumn && treeKind != 0 && t.J2 % .1 > (treeKind == 1 ? .03 : .075)) baseC = C.Lerp(Hsv(18 + t.J * 28, .55, .82), baseC, .25);
-                var shade = C.Lerp(baseC * (dark ? .55 : .72), haze, fog); var lite = C.Lerp(C.Lerp(baseC, rockLit, (dark ? .30 : .32) * (.3 + .7 * t.Lit)), haze, fog);
-                if (winter > .72 && treeKind == 0) lite = C.Lerp(lite, C.Lerp(snowLit, haze, fog), .45);
-                if (treeKind == 1) Leafy(g, t.X, t.Y, t.H, shade, lite, (int)(t.J * 9999)); else Pine(g, t.X, t.Y, t.H, t.H * (treeKind == 2 ? .17 : .24), shade, lite, (int)(t.J * 9999));
-            }
-        });
-    }
-
-    void Pine(GD.Graphics g, double x, double y, double h, double hw, C shade, C lit, int seed)
-    {
-        int n = h < 10 ? 2 : h < 30 ? 4 : 7; var l = new List<GD.PointF> { P(x, y - h) }; var rr = new List<GD.PointF>();
-        for (int i = 1; i <= n; i++)
-        {
-            double t = i / (double)n, w = hw * (.18 + .82 * t) * (.8 + .4 * Hash(i, 1, seed)), w2 = hw * (.18 + .82 * t) * (.8 + .4 * Hash(i, 2, seed)), yy = y - h * (1 - t * .92);
-            l.Add(P(x - w, yy)); if (i < n) l.Add(P(x - w * .45, yy - h * .025));
-            rr.Add(P(x + w2, yy)); if (i < n) rr.Add(P(x + w2 * .45, yy - h * .025));
-        }
-        var all = new List<GD.PointF>(l); for (int i = rr.Count - 1; i >= 0; i--) all.Add(rr[i]);
-        using var bs = new GD.SolidBrush(Col(shade)); g.FillPolygon(bs, all.ToArray());
-        if (h < 5) return;
-        var side = lx > 0 ? new List<GD.PointF>(rr) : l.Skip(1).ToList(); side.Insert(0, P(x, y - h)); side.Add(P(x - (lx > 0 ? hw * .12 : -hw * .12), y - h * .08));
-        using var bl = new GD.SolidBrush(Col(lit)); g.FillPolygon(bl, side.ToArray());
-    }
-
-    void Leafy(GD.Graphics g, double x, double y, double h, C shade, C lit, int seed)
-    {
-        using var bs = new GD.SolidBrush(Col(shade)); using var bl = new GD.SolidBrush(Col(lit));
-        g.FillRectangle(bs, (float)(x - h * .035), (float)(y - h * .4), (float)(h * .07), (float)(h * .42));
-        int n = h < 10 ? 2 : 6;
-        for (int pass = 0; pass < 2; pass++)
-            for (int i = 0; i < n; i++)
-            {
-                double a = Hash(i, 3, seed) * 6.28, d = Hash(i, 4, seed) * h * .2, r = h * (.17 + .12 * Hash(i, 5, seed)), cx = x + Math.Cos(a) * d * 1.2, cy = y - h * .62 + Math.Sin(a) * d;
-                if (pass == 1) { cx += Math.Sign(lx) * r * .22; cy -= r * .25; r *= .72; }
-                g.FillEllipse(pass == 0 ? bs : bl, (float)(cx - r), (float)(cy - r), (float)(r * 2), (float)(r * 2));
-            }
-    }
-
     // ---------------- water ----------------
 
     void Water()
@@ -344,7 +292,7 @@ sealed partial class Painter
         {
             int i = (Math.Clamp((int)y, 0, H - 1) * W + Math.Clamp((int)x, 0, W - 1)) * 4; return new(src[i + 2] / 255.0, src[i + 1] / 255.0, src[i] / 255.0);
         }
-        double calm = style == "Lake" ? R(mood, .25, .9) : R(mood, .9, 1.6), waveS = R(mood, .8, 1.3);
+        double calm = tale == "storm" ? 3.4 : style == "Lake" ? R(mood, .25, .9) : R(mood, .9, 1.6), waveS = R(mood, .8, 1.3);
         Parallel.For((int)Yh, H, y =>
         {
             var r = new Random(ns ^ y * 104729);
@@ -364,7 +312,8 @@ sealed partial class Painter
                 else sy = 2 * Yh - my;
                 var m = From(mx, Math.Max(0, sy));
                 double down = Smooth(0, 1, (y - Yh) / (H - Yh)), fres = .92 - .55 * down + slope * .5;
-                var c = C.Lerp(water * (1 + slope * .5), m, Math.Clamp(fres, .15, .96)) * (dark ? .92 : .97);
+                var deep = C.Lerp(water, dark ? C.Lerp(water, sandShade, .4) : C.Lerp(new(.56, .90, .88), sandLit, .25), Math.Exp(hh * 34) * (dark ? .5 : .85) * (.8 + .4 * (w1 + .5)));   // the bottom shows near the shore
+                var c = C.Lerp(deep * (1 + slope * .5), m, Math.Clamp(fres, .15, .96)) * (dark ? .92 : .97);
                 if (showSun)
                 {
                     double d = (x - sunX) / (H * (.018 + .10 * down)), sp = Smooth(.06, .30, slope + (Hash(x / 2, y, ns) - .5) * .12);

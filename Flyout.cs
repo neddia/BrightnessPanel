@@ -18,6 +18,8 @@ sealed class Flyout : Window
     readonly App app;
     readonly StackPanel body = new() { Margin = new Thickness(12, 12, 12, 2) };
     readonly ScrollViewer scroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
+    /// <summary>Says which preset is on. Above the scroller, so it's in view wherever the panel is scrolled to.</summary>
+    readonly Border pin = new() { Margin = new Thickness(12, 12, 12, 8), CornerRadius = new CornerRadius(8), ClipToBounds = true, Visibility = Visibility.Collapsed };
     bool? lightTheme;
     readonly Dictionary<string, Row> rows = new();
     readonly Dictionary<(string, byte), (Slider Slider, TextBlock Value)> pics = new();
@@ -41,8 +43,12 @@ sealed class Flyout : Window
         Width = 400; SizeToContent = SizeToContent.Height;
         FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
         scroll.Content = body;
-        Content = scroll;
-        Deactivated += (_, _) => { if (!naming) Hide(); };
+        DockPanel.SetDock(pin, Dock.Top);
+        DockPanel.SetDock(foot, Dock.Bottom);
+        Content = new DockPanel { Children = { pin, foot, scroll } };
+        // As wide as the cards, which make room for the scroll bar.
+        scroll.ScrollChanged += (_, _) => pin.Margin = new Thickness(12, 12, 12 + scroll.ActualWidth - scroll.ViewportWidth, 8);
+        Deactivated += (_, _) => { if (naming) return; if (IsVisible && OverTaskbar()) taskbarHide = Environment.TickCount64; Hide(); };
         PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && !naming) Hide(); };
         SizeChanged += (_, _) => Place();
         SourceInitialized += (_, _) =>
@@ -59,6 +65,19 @@ sealed class Flyout : Window
         app.Night.Changed += UpdateNight;
         app.Auto.Changed += UpdateAuto;
         app.Theme.Changed += UpdateTheme;
+        app.Updater.Changed += onlyPercent => { if (!onlyPercent) Rebuild(); else if (updateText != null) updateText.Text = UpdateTitle(); };
+        IsVisibleChanged += (_, _) => { if (!IsVisible) { app.Updater.Seen(); InSettings = false; } };   // opens on the sliders next time
+        WallpaperMaker.Progressed += finished =>
+        {
+            if (finished) wallFinished = true;
+            if (Interlocked.Exchange(ref wallQueued, 1) == 1) return;   // downloads report often: one update covers them all
+            Dispatcher.BeginInvoke(() =>
+            {
+                Interlocked.Exchange(ref wallQueued, 0);
+                if (wallFinished) { wallFinished = false; FillPreviews(); }
+                else foreach (var a in wallLive) a();
+            });
+        };
         app.Dimmer.GammaRefusedChanged += () => Dispatcher.BeginInvoke(Rebuild);
         new WindowInteropHelper(this).EnsureHandle();   // receive display/power messages while hidden
     }
@@ -88,8 +107,37 @@ sealed class Flyout : Window
 
     public void SetLevel(MonitorWorker w, int v) { balance = null; SetWorker(w, v); }
 
+    // Pressing the icon while the panel is open can take the focus away, and so hide it, before the press itself arrives.
+    long? taskbarHide;
+
+    /// <summary>The icon was pressed: closes the panel if it's open. True if this press closed it, so it shouldn't open again.</summary>
+    public bool CloseByIcon()
+    {
+        bool justHidden = taskbarHide is long t && Environment.TickCount64 - t < 600;
+        taskbarHide = null;   // one press only: the next one opens it again
+        if (!IsVisible) return justHidden;
+        if (naming) return false;
+        Hide();
+        return true;
+    }
+
+    /// <summary>Whether the mouse is on the taskbar or the hidden icons next to the clock.</summary>
+    static bool OverTaskbar()
+    {
+        if (!GetCursorPos(out var p)) return false;
+        var name = new System.Text.StringBuilder(64);
+        GetClassName(GetAncestor(WindowFromPoint(p), 2), name, name.Capacity);   // 2 = the outermost window
+        return name.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "NotifyIconOverflowWindow" or "TopLevelWindowForOverflowXamlIsland";
+    }
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [DllImport("user32")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+
     public void ShowFlyout()
     {
+        taskbarHide = null;
         app.Rescan();
         foreach (var w in app.Workers.Values) w.ReadPicture();   // pick up changes made with the monitor's buttons
         Show(); Place(); Activate();
@@ -99,17 +147,43 @@ sealed class Flyout : Window
     void Place()
     {
         var wa = SystemParameters.WorkArea;
-        scroll.MaxHeight = wa.Height - 24;
+        pin.Measure(new Size(Width, double.PositiveInfinity));
+        foot.Measure(new Size(Width, double.PositiveInfinity));
+        scroll.MaxHeight = wa.Height - 24 - pin.DesiredSize.Height - foot.DesiredSize.Height;
         Left = wa.Right - ActualWidth - 12; Top = wa.Bottom - ActualHeight - 12;
+    }
+
+    void UpdatePin()
+    {
+        var s = app.Settings;
+        pin.Visibility = s.ActivePreset != null ? Visibility.Visible : Visibility.Collapsed;
+        pin.Child = null;
+        body.Margin = new Thickness(12, s.ActivePreset != null ? 2 : 12, 12, 2);
+        if (s.ActivePreset is not { } name) return;
+        var tint = new Border { CornerRadius = new CornerRadius(8), Opacity = .2 };
+        tint.SetResourceReference(Border.BackgroundProperty, "Accent");
+        var star = Icon("\uE735"); star.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+        var off = Chip("Turn off"); off.FontSize = 12; off.Padding = new Thickness(10, 3, 10, 3); off.Margin = new Thickness(12, 0, 0, 0); off.VerticalAlignment = VerticalAlignment.Center;
+        off.ToolTip = "Switch the preset off and go back to how it was";
+        off.Click += (_, _) => { EndPreset(); Rebuild(); };
+        DockPanel.SetDock(off, Dock.Right);
+        var title = Text($"Preset “{name}” is on", 13, "Fg"); title.FontWeight = FontWeights.SemiBold; title.TextTrimming = TextTrimming.CharacterEllipsis;
+        var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { title } };
+        if (s.AutoOn && s.Latitude != null) words.Children.Add(Text("Auto brightness is paused", 11, "Fg"));
+        pin.Child = new Grid { Children = { tint, new DockPanel { Margin = new Thickness(14, 7, 8, 7), Children = { star, off, words } } } };
     }
 
     public void Rebuild()
     {
         if (dragging > 0 || naming) { foreach (var w in app.Workers.Values) UpdateRow(w); return; }
-        body.Children.Clear(); rows.Clear(); pics.Clear(); reverts.Clear(); presetChips.Clear(); nightState = null; nightStatus = null; themeState = null; themeStatus = null; admRow = null; autoState = null; autoStatus = null; resumeBtn = null; nowDot = null; all = null;
+        body.Children.Clear(); rows.Clear(); pics.Clear(); reverts.Clear(); presetChips.Clear(); nightState = null; nightStatus = null; themeState = null; themeStatus = null; wallPreviews = null; wallLive.Clear(); admRow = null; autoState = null; autoStatus = null; resumeBtn = null; nowDot = null; all = null; updateText = null;
+        UpdatePin();
+        FillFoot();
+        if (InSettings) { SettingsPage(); return; }
         var ws = app.Workers.Values.OrderBy(w => w.Name).ToList();
         var s = app.Settings;
 
+        if (app.Updater.Phase != UpdatePhase.None || app.Updater.Notice != null) body.Children.Add(UpdateCard());
         if (ws.Count > 0 && s.Latitude == null) body.Children.Add(LocationCard());
         if (app.Dimmer.GammaRefused) body.Children.Add(GammaCard());
         if (!s.StartAsked && (App.FakeNewPc || !App.StartsWithWindows())) body.Children.Add(StartCard());
@@ -187,7 +261,12 @@ sealed class Flyout : Window
         {
             var b = Chip(p.Name);
             b.ToolTip = PresetTip(p);
-            if (s.ActivePreset == p.Name) Selected(b);
+            if (s.ActivePreset == p.Name)
+            {
+                Selected(b);
+                var check = new TextBlock { Text = "\uE73E", FontSize = 12, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 7, 0) };
+                b.Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { check, new TextBlock { Text = p.Name, FontWeight = FontWeights.SemiBold } } };
+            }
             b.Click += (_, _) => TogglePreset(p);
             var del = new MenuItem { Header = $"Delete “{p.Name}”" };
             del.Click += (_, _) => { if (s.ActivePreset == p.Name) EndPreset(); s.Presets.Remove(p); s.Save(); Rebuild(); };
@@ -199,14 +278,143 @@ sealed class Flyout : Window
         if (ws.Count > 0) chips.Children.Add(add);
         presets.Children.Add(chips);
         body.Children.Add(Card(presets, 14));
-        if (About.SupportUrl != "")
-        {
-            var tip = Chip("\u2665  Support this app"); tip.FontSize = 12; tip.HorizontalAlignment = HorizontalAlignment.Center; tip.Margin = new Thickness(0, 2, 0, 2);
-            tip.ToolTip = "Leave a tip on Ko-fi (opens in your browser)";
-            tip.Click += (_, _) => About.Open(About.SupportUrl);
-            body.Children.Add(tip);
-        }
         foreach (var w in ws) UpdateRow(w);
+    }
+
+    /// <summary>Always in view under the cards, however long they get.</summary>
+    readonly DockPanel foot = new() { Margin = new Thickness(12, 4, 12, 10), LastChildFill = false };
+
+    /// <summary>The app's own settings are showing instead of the sliders.</summary>
+    internal bool InSettings { get; set; }
+
+    void FillFoot()
+    {
+        foot.Children.Clear();
+        var gear = Chip(InSettings ? "Back" : "Settings"); gear.FontSize = 12; gear.Margin = new Thickness(0); gear.Padding = new Thickness(12, 5, 12, 5);
+        var glyph = Icon(InSettings ? "\uE72B" : "\uE713"); glyph.FontSize = 12; glyph.Margin = new Thickness(0, 1, 7, 0);
+        glyph.SetResourceReference(TextBlock.ForegroundProperty, "Fg");
+        gear.Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { glyph, new TextBlock { Text = InSettings ? "Back" : "Settings" } } };
+        System.Windows.Automation.AutomationProperties.SetName(gear, InSettings ? "Back" : "Settings");
+        gear.ToolTip = InSettings ? "Back to the sliders" : "Startup, updates, location and more";
+        gear.Click += (_, _) => Turn(!InSettings);
+        DockPanel.SetDock(gear, Dock.Right); foot.Children.Add(gear);
+        if (About.SupportUrl == "") return;
+        var tip = Chip("\u2665  Support this app"); tip.FontSize = 12; tip.Margin = new Thickness(0); tip.Padding = new Thickness(12, 5, 12, 5);
+        tip.ToolTip = "Leave a tip on Ko-fi (opens in your browser)";
+        tip.Click += (_, _) => About.Open(About.SupportUrl);
+        DockPanel.SetDock(tip, Dock.Left); foot.Children.Add(tip);
+    }
+
+    void Turn(bool settings)
+    {
+        if (animating) return;   // a section is still sliding
+        InSettings = settings;
+        Rebuild();
+        scroll.ScrollToTop();
+        foot.Children.OfType<Button>().First().Focus();   // the button just pressed was replaced
+    }
+
+    public void ShowSettings()
+    {
+        ShowFlyout();
+        if (!InSettings) Turn(true);
+    }
+
+    void SettingsPage()
+    {
+        var s = app.Settings;
+        var title = Text("Settings", 16, "Fg"); title.FontWeight = FontWeights.SemiBold; title.Margin = new Thickness(4, 0, 0, 10);
+        body.Children.Add(title);
+
+        StackPanel Group(string glyph, string name)
+        {
+            var p = new StackPanel();
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            head.Children.Add(Icon(glyph));
+            var t = Text(name, 13, "Fg"); t.FontWeight = FontWeights.SemiBold; head.Children.Add(t);
+            p.Children.Add(head);
+            body.Children.Add(Card(p, 14));
+            return p;
+        }
+        // Reads back after each change, so a switch never shows something that didn't happen.
+        void Option(StackPanel p, string name, string about, Func<bool> get, Action<bool> set)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 5, 0, 5), Background = Brushes.Transparent };
+            var sw = new CheckBox { Style = (Style)app.Resources["Switch"], IsChecked = get(), Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            System.Windows.Automation.AutomationProperties.SetName(sw, name);
+            System.Windows.Automation.AutomationProperties.SetHelpText(sw, about);
+            bool reading = false;
+            void Flip(object _, RoutedEventArgs e)
+            {
+                if (reading) return;
+                try { set(sw.IsChecked == true); } catch (Exception ex) { Log.Error("settings page", ex); }
+                s.Save();
+                reading = true; sw.IsChecked = get(); reading = false;
+            }
+            sw.Checked += Flip; sw.Unchecked += Flip;
+            DockPanel.SetDock(sw, Dock.Right); row.Children.Add(sw);
+            var sub = Text(about, 11, "Dim"); sub.TextWrapping = TextWrapping.Wrap;
+            var words = new StackPanel { Cursor = Cursors.Hand, Background = Brushes.Transparent, Children = { Text(name, 13, "Fg"), sub } };
+            words.MouseLeftButtonUp += (_, _) => sw.IsChecked = sw.IsChecked != true;
+            row.Children.Add(words);
+            p.Children.Add(row);
+        }
+        Button Small(string label, string tip, Action act)
+        {
+            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6); b.ToolTip = tip;
+            b.Click += (_, _) => act();
+            return b;
+        }
+
+        var windows = Group("\uE7E8", "Windows");
+        Option(windows, "Start with Windows", "Night color, auto brightness and the theme only run while the app is open.",
+            App.StartsWithWindows, on => { App.SetStartup(on); s.StartAsked = true; });
+        Option(windows, "Show in Start menu", "So you can find it by searching in Windows.",
+            App.InStartMenu, on => { App.SetInStartMenu(on); s.MenuAsked = true; });
+
+        if (About.ProjectUrl != "")
+        {
+            var updates = Group("\uE896", "Updates");
+            var u = app.Updater;
+            updateText = Text(u.Phase != UpdatePhase.None || u.Notice != null ? UpdateTitle() : u.NewVersion != null ? $"Version {u.NewVersion} is out. You have {About.Version}." : $"You're using version {About.Version}", 12, "Fg");
+            updateText.TextWrapping = TextWrapping.Wrap; updateText.Margin = new Thickness(0, 0, 0, 8);
+            updates.Children.Add(updateText);
+            var row = UpdateButtons();
+            if (row.Children.Count == 0 && u.NewVersion != null && u.Phase == UpdatePhase.None)   // put away with "Not now"
+                row.Children.Add(Small($"Update to {u.NewVersion}", "Downloads it from GitHub, then closes and reopens the app. Your settings stay.", () => _ = u.Install()));
+            else if (row.Children.Count == 0 && u.Phase is UpdatePhase.None or UpdatePhase.Latest)
+                row.Children.Add(Small("Check for updates", "Asks GitHub for the newest version", () => _ = u.Check(asked: true)));
+            if (row.Children.Count > 0) updates.Children.Add(row);
+            Option(updates, "Check every day", "Asks GitHub for the newest version. Nothing downloads until you say so.",
+                () => s.UpdateCheck, on => s.UpdateCheck = on);
+        }
+
+        var place = Group("\uE81D", "Location");
+        var hint = Text((s.ZipNear != "" ? $"Not listed, using nearby {s.ZipNear}. " : s.Zip == "" && s.Latitude != null ? "Using this PC's location. " : "") + "Used for sunrise and sunset, and stays on this PC.", 11, "Dim");
+        hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, 0, 0, 6);
+        var box = new TextBox { Text = s.Zip, Width = 80, MaxLength = 10, FontSize = 12, Padding = new Thickness(6, 3, 6, 3), Margin = new Thickness(8, 0, 8, 0), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
+        System.Windows.Automation.AutomationProperties.SetName(box, "ZIP code");
+        void SaveZip()
+        {
+            if (ZipCodes.TryFind(box.Text, out var zip, out var a, out var o, out var near)) { SetLocation(a, o, zip, near); return; }
+            box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+            hint.Text = "That isn't a US ZIP code. Type the 5 digits.";
+        }
+        var save = Small("Save", "Uses this ZIP code from now on", SaveZip); save.Margin = new Thickness(0); save.Visibility = Visibility.Collapsed;
+        box.TextChanged += (_, _) => save.Visibility = box.Text.Trim() != s.Zip ? Visibility.Visible : Visibility.Collapsed;
+        box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; SaveZip(); } };
+        var zl = Text("ZIP code", 13, "Fg"); zl.VerticalAlignment = VerticalAlignment.Center;
+        place.Children.Add(hint);
+        place.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4), Children = { zl, box, save } });
+
+        var help = Group("\uE897", "Help");
+        var key = Text("Screens too dark to read? Press Ctrl + Alt + Home to turn off extra dimming.", 11, "Dim"); key.TextWrapping = TextWrapping.Wrap; key.Margin = new Thickness(0, 0, 0, 8);
+        help.Children.Add(key);
+        var links = new WrapPanel { Margin = new Thickness(0, 0, 0, -6) };
+        if (About.ProjectUrl != "") links.Children.Add(Small("Website", "Opens the project's page in your browser", () => About.Open(About.ProjectUrl)));
+        links.Children.Add(Small("Open log folder", "The app's settings and its log, for working out problems", App.OpenLogs));
+        links.Children.Add(Small("Quit", "Closes the app. Night color, auto brightness and the theme stop until it's opened again.", () => app.Quit("Quit in the settings")));
+        help.Children.Add(links);
     }
 
     static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -294,17 +502,17 @@ sealed class Flyout : Window
             p.WaitForExit(15000);
             return TryLocation(o, out var a, out var b) ? (a, b) : null;
         }
-        catch (Exception ex) { Log.Write("location: " + ex.Message); return null; }
+        catch (Exception ex) { Log.Error("location", ex); return null; }
     }
 
     /// <summary>Shown on a new PC: everything here only works while the app is running.</summary>
     FrameworkElement StartCard() => AskCard("\uE7E8", "Start with Windows?",
-        "Night color, auto brightness and the theme only run while Brightness Panel is open. Put the app where you want to keep it first; you can change this later by right-clicking its icon by the clock.",
+        "Night color, auto brightness and the theme only run while Brightness Panel is open. Put the app where you want to keep it first; you can change this later in Settings.",
         yes => { if (yes) App.MakeStartupLink(); app.Settings.StartAsked = true; });
 
     /// <summary>Asked after the startup question, so there's only one at a time.</summary>
     FrameworkElement MenuCard() => AskCard("\uE721", "Add to the Start menu?",
-        "Then you can find Brightness Panel by searching in Windows. You can change this later by right-clicking its icon by the clock.",
+        "Then you can find Brightness Panel by searching in Windows. You can change this later in Settings.",
         yes => { if (yes) App.MakeMenuLink(); app.Settings.MenuAsked = true; });
 
     /// <summary>A yes/no question at the top of the panel.</summary>
@@ -328,6 +536,58 @@ sealed class Flyout : Window
         }
         p.Children.Add(row);
         return Card(p, 14);
+    }
+
+    TextBlock? updateText;
+
+    string UpdateTitle() => app.Updater.Phase switch
+    {
+        UpdatePhase.Checking => "Checking for updates…",
+        UpdatePhase.Latest => $"You have the latest version ({About.Version})",
+        UpdatePhase.Available => $"Version {app.Updater.NewVersion} is out",
+        UpdatePhase.Downloading => $"Downloading version {app.Updater.NewVersion}… {app.Updater.Percent}%",
+        UpdatePhase.Restarting => "Opening the new version…",
+        UpdatePhase.Failed => app.Updater.Error,
+        _ => app.Updater.Notice ?? "",
+    };
+
+    /// <summary>A new version, how getting it is going, or what checking for one came to.</summary>
+    FrameworkElement UpdateCard()
+    {
+        var u = app.Updater;
+        var p = new StackPanel();
+        var head = new DockPanel();
+        head.Children.Add(Icon(u.Phase == UpdatePhase.Failed ? "\uE7BA" : u.Phase is UpdatePhase.Latest or UpdatePhase.None ? "\uE73E" : "\uE896"));
+        updateText = Text(UpdateTitle(), 13, "Fg"); updateText.FontWeight = FontWeights.SemiBold; updateText.TextWrapping = TextWrapping.Wrap;
+        head.Children.Add(updateText);
+        p.Children.Add(head);
+        var row = UpdateButtons();
+        row.Margin = new Thickness(0, 8, 0, -6);
+        if (row.Children.Count > 0) p.Children.Add(row);
+        return Card(p, 14);
+    }
+
+    /// <summary>What can be done about an update right now; empty if nothing.</summary>
+    WrapPanel UpdateButtons()
+    {
+        var u = app.Updater;
+        var row = new WrapPanel();
+        void Add(string label, string tip, Action act, bool main = false)
+        {
+            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6); b.ToolTip = tip;
+            if (main) Selected(b);
+            b.Click += (_, _) => act();
+            row.Children.Add(b);
+        }
+        if (u.Phase is UpdatePhase.Available or UpdatePhase.Failed && u.NewVersion != null)
+        {
+            Add(u.Phase == UpdatePhase.Failed ? "Try again" : $"Update to {u.NewVersion}", "Downloads it from GitHub, then closes and reopens the app. Your settings stay.", () => _ = u.Install(), main: true);
+            Add("What's new", "Opens the release page in your browser", u.OpenPage);
+            Add("Not now", "Hides this until the app is next opened. It stays in Settings.", u.NotNow);
+        }
+        else if (u.Phase == UpdatePhase.Failed)
+            Add("Try again", "Checks for updates again", () => _ = u.Check(asked: true), main: true);
+        return row;
     }
 
     /// <summary>Shown when Windows refuses a graphics-card color change.</summary>
@@ -383,7 +643,7 @@ sealed class Flyout : Window
         return t;
     }
 
-    void Selected(Button b) { b.SetResourceReference(BackgroundProperty, "Accent"); b.SetResourceReference(ForegroundProperty, "OnAccent"); }
+    void Selected(Button b) { b.Tag = "on"; b.SetResourceReference(BackgroundProperty, "Accent"); b.SetResourceReference(ForegroundProperty, "OnAccent"); }
 
     /// <summary>A card with a clickable header (icon, title, state, chevron) that opens and closes its content.</summary>
     Border Section(string glyph, string title, string? state, bool open, string tip, Action toggle, Func<FrameworkElement> content, out TextBlock? stateText)
@@ -655,7 +915,7 @@ sealed class Flyout : Window
             {
                 bool on = read == cur;
                 if (on) Selected(b);
-                else { b.SetResourceReference(BackgroundProperty, "ChipBg"); b.SetResourceReference(ForegroundProperty, "Fg"); }
+                else { b.Tag = null; b.SetResourceReference(BackgroundProperty, "ChipBg"); b.SetResourceReference(ForegroundProperty, "Fg"); }
             }
         }
         if (reverts.TryGetValue(w.Key, out var rv)) rv.Visibility = w.PictureChanged ? Visibility.Visible : Visibility.Hidden;
@@ -927,7 +1187,6 @@ sealed class Flyout : Window
     }
 
     TextBlock? themeState, themeStatus;
-    bool paintRequested;
     FrameworkElement? admRow;
 
     Preset? PresetTheme => app.Settings.ActivePreset is { } n ? app.Settings.Presets.FirstOrDefault(p => p.Name == n && p.Dark != null) : null;
@@ -958,6 +1217,133 @@ sealed class Flyout : Window
         if (themeState != null) themeState.Text = ThemeStateText();
         if (themeStatus != null) themeStatus.Text = ThemeStatusText();
         if (admRow != null) admRow.Visibility = app.Settings.ThemeOn && ThemeSwitch.AdmSwitching() ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // Reading a full-size wallpaper takes a while, and the panel is redrawn every time it opens.
+    readonly Dictionary<string, (DateTime Written, BitmapImage Image)> thumbCache = new();
+    BitmapImage SmallPicture(string file)
+    {
+        var written = File.GetLastWriteTimeUtc(file);
+        if (thumbCache.TryGetValue(file, out var c) && c.Written == written) return c.Image;
+        var bi = new BitmapImage(); bi.BeginInit(); bi.UriSource = new Uri(file); bi.DecodePixelWidth = 248; bi.CacheOption = BitmapCacheOption.OnLoad;
+        bi.CreateOptions = BitmapCreateOptions.IgnoreImageCache; bi.EndInit(); bi.Freeze();
+        if (thumbCache.Count >= 16) thumbCache.Clear();
+        thumbCache[file] = (written, bi);
+        return bi;
+    }
+
+    // ---- wallpaper previews ----
+
+    StackPanel? wallPreviews;
+    readonly List<Action> wallLive = new();              // redraw the progress of what's being made
+    readonly HashSet<string> wallBusy = new(), wallAsked = new();   // pairs being made for the panel; pairs asked for with "Preview"
+    readonly Dictionary<string, long> wallTried = new(); // when a pair was last made for the panel, so one that stays missing isn't asked for non-stop
+    int wallQueued; volatile bool wallFinished;
+
+    /// <summary>Today's day and night pictures, one for each monitor in its shape. The pair on screen now is made if it's
+    /// missing. The other one costs a download or several seconds of all cores and may never be looked at, so it's only
+    /// made when its time comes, or when asked for here.</summary>
+    void FillPreviews()
+    {
+        if (wallPreviews is not { } panel) return;
+        panel.Children.Clear(); wallLive.Clear();
+        var s = app.Settings; var t = app.Theme;
+        var (dd, nd) = t.PreviewDates(); var mons = WallpaperMaker.Screens();
+        foreach (var (dark, date, name) in new[] { (false, dd, "Day"), (true, nd, "Night") })
+        {
+            int rr = t.Reroll(date); bool now = dark == (t.WantDark == true);
+            string slot = $"{date:yyyy-MM-dd}|{dark}|{rr}|{s.WallOnline}|{string.Join(",", mons.Select(m => $"{m.W}x{m.H}"))}";
+            var files = mons.Select((m, i) => WallpaperMaker.Picture(date, dark, rr, i, m, s.WallOnline)).ToList();
+            bool missing = files.Contains(null), may = s.ThemeWallpaper && !t.PaintFailed && (s.ThemeOn || !s.WallOnline);   // nothing is downloaded until the day/night theme is on
+            if (missing && may && (now || wallAsked.Contains(slot)) && !wallBusy.Contains(slot) && !(wallTried.TryGetValue(slot, out var at) && Environment.TickCount64 - at < 60000))
+            {
+                wallBusy.Add(slot);
+                if (wallTried.Count > 20) wallTried.Clear();
+                if (!t.MakePair(dark, () => { wallBusy.Remove(slot); wallTried[slot] = Environment.TickCount64; FillPreviews(); })) wallBusy.Remove(slot);
+            }
+            (string Doing, double? Part)? Doing(int i) => files[i] != null ? null : WallpaperMaker.Working(date, dark, rr, i, mons[i]) ?? (wallBusy.Contains(slot) ? ("starting", null) : null);
+            bool making = Enumerable.Range(0, mons.Count).Any(i => Doing(i) != null);
+
+            var tiles = new WrapPanel();
+            for (int k = 0; k < mons.Count; k++)
+            {
+                int i = k; var f = files[i];
+                var tile = new Border { Height = 72, Width = Math.Clamp(Math.Round(72.0 * mons[i].W / mons[i].H), 30, 200), CornerRadius = new CornerRadius(6), Background = Res("ChipBg"), Margin = new Thickness(0, 0, 6, 4) };
+                System.Windows.Automation.AutomationProperties.SetName(tile, $"{name} picture for screen {i + 1}");
+                if (f != null)
+                    try
+                    {
+                        tile.Background = new ImageBrush(SmallPicture(f)) { Stretch = Stretch.UniformToFill };
+                        var credit = WallpaperMaker.IsOnline(f) ? OnlineWallpaper.CreditFor(f) : null;
+                        tile.ToolTip = (credit != null ? $"{credit.Title}\n{credit.By}" : WallpaperMaker.Caption(new[] { f })) + "\nClick to open it";
+                        tile.Cursor = Cursors.Hand;
+                        tile.MouseLeftButtonUp += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(f) { UseShellExecute = true });
+                    }
+                    catch (Exception ex) { Log.Error("wallpaper preview", ex); }
+                else if (Doing(i) != null)
+                {
+                    double length = tile.Width - 12;
+                    var slide = new TranslateTransform();
+                    var fill = new Border { CornerRadius = new CornerRadius(2), HorizontalAlignment = HorizontalAlignment.Left, RenderTransform = slide };
+                    fill.SetResourceReference(Border.BackgroundProperty, "Accent");
+                    var bar = new Border { Height = 4, Width = length, CornerRadius = new CornerRadius(2), Background = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center, Child = fill };
+                    bool? sliding = null;
+                    void Show()
+                    {
+                        // Fills up when it's known how far it is, otherwise a piece slides back and forth.
+                        var p = Doing(i)?.Part; fill.Width = length * (p ?? .35);
+                        if (sliding == (p == null)) return;
+                        sliding = p == null;
+                        slide.BeginAnimation(TranslateTransform.XProperty, p != null ? null : new System.Windows.Media.Animation.DoubleAnimation(0, length * .65, TimeSpan.FromSeconds(.9))
+                            { AutoReverse = true, RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever, EasingFunction = new System.Windows.Media.Animation.SineEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseInOut } });
+                    }
+                    Show(); wallLive.Add(Show);
+                    tile.Child = bar;
+                }
+                tiles.Children.Add(tile);
+            }
+
+            var words = new StackPanel();
+            TextBlock Line(string text) { var x = Text(text, 11, "Dim"); x.TextWrapping = TextWrapping.Wrap; words.Children.Add(x); return x; }
+            if (making)
+            {
+                var line = Line("");
+                void Show()
+                {
+                    var parts = Enumerable.Range(0, mons.Count).Where(i => Doing(i) != null).Select(i => { var d = Doing(i)!.Value; return (mons.Count > 1 ? $"Screen {i + 1}: " : "") + d.Doing + (d.Part is double p ? $" {p * 100:0}%" : "…"); }).ToList();
+                    line.Text = string.Join("\n", parts);
+                }
+                Show(); wallLive.Add(Show);
+            }
+            else if (missing)
+            {
+                bool other = may && !now && !wallAsked.Contains(slot);
+                Line(!s.ThemeWallpaper ? "Off" : t.PaintFailed ? "Couldn't make it. Check the folder, or try New pair." : !may ? "Shown once this is on" : other ? $"Only {(s.WallOnline ? "downloaded" : "painted")} when it's needed." : "Not there yet. Open the panel again in a minute to retry.");
+                if (other)
+                {
+                    var b = Chip("Preview"); b.FontSize = 12; b.Padding = new Thickness(10, 3, 10, 3); b.Margin = new Thickness(0, 4, 0, 2); b.HorizontalAlignment = HorizontalAlignment.Left;
+                    b.ToolTip = $"{(s.WallOnline ? "Download" : "Paint")} the {name.ToLower()} pictures now";
+                    b.Click += (_, _) => { if (wallAsked.Count > 20) wallAsked.Clear(); Crew.Hurry(); wallAsked.Add(slot); t.ForgetPaintFailure(); FillPreviews(); };
+                    words.Children.Add(b);
+                }
+            }
+            var have = files.Where(f => f != null).Select(f => f!).ToList();
+            if (!s.WallOnline && have.Count > 0) Line(WallpaperMaker.Caption(have));   // names what's in them
+            else foreach (var f in have)
+            {
+                var credit = WallpaperMaker.IsOnline(f) ? OnlineWallpaper.CreditFor(f) : null;
+                var x = Line(credit != null ? credit.Title : WallpaperMaker.IsOnline(f) ? "Photo" : "Generated for now");
+                x.TextWrapping = TextWrapping.NoWrap; x.TextTrimming = TextTrimming.CharacterEllipsis; x.HorizontalAlignment = HorizontalAlignment.Left;
+                if (credit == null) { if (!WallpaperMaker.IsOnline(f)) x.ToolTip = "No picture could be had for this screen, so one was generated on this PC instead."; continue; }
+                x.ToolTip = $"{credit.Title}\n{credit.By}" + (credit.Page != "" ? "\nClick to open its page" : "");
+                if (credit.Page == "") continue;
+                x.Cursor = Cursors.Hand; x.TextDecorations = TextDecorations.Underline;
+                x.MouseLeftButtonUp += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(credit.Page) { UseShellExecute = true });
+            }
+
+            var head = Text(name + (now && s.ThemeOn && s.ThemeWallpaper ? " · on screen now" : ""), 12, "Fg"); head.Margin = new Thickness(0, 0, 0, 4);
+            panel.Children.Add(new StackPanel { Margin = new Thickness(0, 0, 0, 10), Children = { head, tiles, words } });
+        }
     }
 
     FrameworkElement ThemeBlock()
@@ -994,7 +1380,7 @@ sealed class Flyout : Window
         adm.Children.Add(admText);
         adm.Children.Add(new WrapPanel { Children = { SmallChip("Turn off Auto Dark Mode's switching", false, "Sets its automatic theme switching to off. It stays installed; turn it back on in its own window.", () =>
         {
-            try { ThemeSwitch.StopAdmSwitching(); } catch (Exception ex) { Log.Write("theme: " + ex.Message); }
+            try { ThemeSwitch.StopAdmSwitching(); } catch (Exception ex) { Log.Error("theme", ex); }
         }) } });
         admRow = adm;
         block.Children.Add(adm);
@@ -1004,8 +1390,10 @@ sealed class Flyout : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(124) });
         int row = 0;
+        bool sectionOn = true;   // the rows under a switch that's off are dimmed and can't be clicked
         void Add(UIElement label, UIElement content, UIElement? right = null)
         {
+            if (!sectionOn) foreach (var x in new[] { label, content, right }) if (x != null) { x.Opacity = .4; x.IsEnabled = false; }
             grid.RowDefinitions.Add(new RowDefinition());
             Grid.SetRow(label, row); grid.Children.Add(label);
             Grid.SetRow(content, row); Grid.SetColumn(content, 1); if (right == null) Grid.SetColumnSpan(content, 2); grid.Children.Add(content);
@@ -1021,9 +1409,14 @@ sealed class Flyout : Window
         void Head(string text, bool on, Action<bool> set)
         {
             var h = L(text, true);
-            var tg = SmallChip(on ? "Included" : "Not changed", on, on ? "Click to leave this alone" : "Click to switch this too", () => { set(!on); Save(); });
-            tg.FontSize = 11; tg.Padding = new Thickness(8, 1, 8, 2); tg.Margin = new Thickness(0, 8, 0, 2); tg.HorizontalAlignment = HorizontalAlignment.Right;
+            var tg = new CheckBox { Style = (Style)app.Resources["Switch"], IsChecked = on, ToolTip = on ? $"On: changes with day and night. Turn off to leave your {text.ToLower()} alone." : $"Off: your {text.ToLower()} is left alone",
+                Margin = new Thickness(0, 8, 0, 2), HorizontalAlignment = HorizontalAlignment.Right };
+            System.Windows.Automation.AutomationProperties.SetName(tg, text);
+            void Flip(object _, RoutedEventArgs e) { set(!on); Save(); Rebuild(); }   // not Click: screen readers flip it without one
+            if (on) tg.Unchecked += Flip; else tg.Checked += Flip;
+            sectionOn = true;
             Add(h, new Border(), tg);
+            sectionOn = on;
             Grid.SetColumnSpan(h, 2);
         }
         void Offset(string name, string after, int val, Action<int> set)
@@ -1084,7 +1477,7 @@ sealed class Flyout : Window
             Add(L(name), label, choose);
         }
         var source = new WrapPanel { Margin = new Thickness(0, 2, 0, 0), Children = {
-            SmallChip("Generated", s.WallDaily && !s.WallOnline, "A new light-and-blue day picture and a dark night picture every day, drawn by the app and sized for each monitor. Same place day and night, with something in it to spot; some are rare.", () => { s.WallDaily = true; s.WallOnline = false; Save(); }),
+            SmallChip("Generated", s.WallDaily && !s.WallOnline, "A new light-and-blue day picture and a dark night picture every day, drawn by the app and sized for each monitor. Same place day and night, with something different to spot on each monitor; some are rare.", () => { Crew.Hurry(); s.WallDaily = true; s.WallOnline = false; Save(); }),
             SmallChip("Photos & art", s.WallDaily && s.WallOnline, "A new photo or painting every day and night: featured photographs from Wikimedia Commons and public-domain paintings from the Cleveland Museum of Art, picked to be light and blue by day and dark and warm at night, cropped for each monitor", () => { s.WallDaily = true; s.WallOnline = true; Save(); }),
             SmallChip("My pictures", !s.WallDaily, "Use two pictures you pick", () => { s.WallDaily = false; Save(); }) } };
         Add(L("Source"), source);
@@ -1096,54 +1489,11 @@ sealed class Flyout : Window
         }
         if (s.WallDaily)
         {
-            var (dd, nd) = t.PreviewDates();
-            var thumbs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 4) };
-            bool missing = false;
-            foreach (var (dark, date, cap) in new[] { (false, dd, "Day"), (true, nd, "Night") })
-            {
-                var files = WallpaperMaker.Existing(date, dark, t.Reroll(date), s.WallOnline);
-                // the landscape monitor's picture shows best here
-                var f = files.FirstOrDefault(x => System.Text.RegularExpressions.Regex.Match(x, @"\((\d+)x(\d+)\)") is { Success: true } m && int.Parse(m.Groups[1].Value) > int.Parse(m.Groups[2].Value)) ?? files.FirstOrDefault();
-                var box = new Border { Width = 124, Height = 70, CornerRadius = new CornerRadius(6), Background = Res("ChipBg"), ClipToBounds = true };
-                if (f != null)
-                {
-                    try
-                    {
-                        var bi = new BitmapImage(); bi.BeginInit(); bi.UriSource = new Uri(f); bi.DecodePixelWidth = 248; bi.CacheOption = BitmapCacheOption.OnLoad; bi.EndInit(); bi.Freeze();
-                        box.Background = new ImageBrush(bi) { Stretch = Stretch.UniformToFill };
-                        box.ToolTip = string.Join("\n", files.Select(Path.GetFileName));
-                        box.Cursor = Cursors.Hand;
-                        box.MouseLeftButtonUp += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(f) { UseShellExecute = true });
-                    }
-                    catch (Exception ex) { Log.Write("wallpaper preview: " + ex.Message); }
-                }
-                else { missing = true; box.Child = new TextBlock { Text = t.PaintFailed ? "Couldn't save it" : !s.WallOnline ? "Generating…" : s.ThemeOn ? "Finding…" : "Shown once this is on", FontSize = 11, Foreground = Res("Dim"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }; }
-                var credit = f != null && f.EndsWith(".jpg") ? OnlineWallpaper.CreditFor(f) : null;
-                var capText = Text($"{cap} · {(credit != null ? credit.Title : f == null ? (t.PaintFailed ? "check the folder" : !s.WallOnline ? "generating" : s.ThemeOn ? "finding a picture" : "not downloaded yet") : f.EndsWith(".jpg") ? "photo" : WallpaperMaker.Caption(date, dark, t.Reroll(date)))}", 11, "Dim");
-                if (s.WallOnline && f != null && !f.EndsWith(".jpg"))
-                {
-                    capText.Text = $"{cap} · generated for now";
-                    capText.ToolTip = "No picture could be had for this screen, so one was generated on this PC instead.";
-                }
-                capText.Margin = new Thickness(0, 3, 0, 0); capText.Width = 124; capText.TextTrimming = TextTrimming.CharacterEllipsis;
-                if (!s.WallOnline && f != null) { capText.TextWrapping = TextWrapping.Wrap; box.ToolTip = capText.Text + "\n" + box.ToolTip; }   // names what's in it
-                if (credit != null)
-                {
-                    capText.ToolTip = $"{credit.Title}\n{credit.By}\nClick to open its page";
-                    box.ToolTip = $"{credit.Title}\n{credit.By}";
-                    if (credit.Page != "")
-                    {
-                        capText.Cursor = Cursors.Hand; capText.TextDecorations = TextDecorations.Underline;
-                        capText.MouseLeftButtonUp += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(credit.Page) { UseShellExecute = true });
-                    }
-                }
-                thumbs.Children.Add(new StackPanel { Margin = new Thickness(0, 0, 8, 0), Children = { box, capText } });
-            }
-            // Nothing is downloaded until the day/night theme is on.
-            if (missing && !paintRequested && !t.PaintFailed && (s.ThemeOn || !s.WallOnline)) { paintRequested = true; t.PaintAhead(() => { paintRequested = false; Rebuild(); }, Rebuild); }
-            Add(new Border(), thumbs);
+            wallPreviews = new StackPanel { Margin = new Thickness(0, 4, 0, 4) };
+            FillPreviews();
+            Add(new Border(), wallPreviews);
             var acts = new WrapPanel { Children = {
-                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Generate a different day and night picture for today", () => t.NewPair()),
+                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Generate a different day and night picture for today", () => { Crew.Hurry(); t.ForgetPaintFailure(); t.NewPair(); }),
                 SmallChip("Open folder", false, WallpaperMaker.Folder, () => { System.IO.Directory.CreateDirectory(WallpaperMaker.Folder); System.Diagnostics.Process.Start("explorer.exe", WallpaperMaker.Folder); }) } };
             Add(new Border(), acts);
         }
@@ -1489,12 +1839,17 @@ sealed class Flyout : Window
     {
         ShowActivated = false; Left = -5000; Top = -5000; Show(); scroll.MaxHeight = double.PositiveInfinity; UpdateLayout();
         double w = body.ActualWidth + body.Margin.Left + body.Margin.Right, h = body.ActualHeight + body.Margin.Top + body.Margin.Bottom;
+        double top = pin.DesiredSize.Height, under = top + h; h = under + foot.DesiredSize.Height;
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
         {
             dc.DrawRectangle(Background, null, new Rect(0, 0, w, h));
             dc.DrawRectangle(new VisualBrush(body) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,
-                new Rect(body.Margin.Left, body.Margin.Top, body.ActualWidth, body.ActualHeight));
+                new Rect(body.Margin.Left, top + body.Margin.Top, body.ActualWidth, body.ActualHeight));
+            if (top > 0) dc.DrawRectangle(new VisualBrush(pin) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,
+                new Rect(pin.Margin.Left, pin.Margin.Top, pin.ActualWidth, pin.ActualHeight));
+            dc.DrawRectangle(new VisualBrush(foot) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,
+                new Rect(foot.Margin.Left, under + foot.Margin.Top, foot.ActualWidth, foot.ActualHeight));
         }
         var bmp = new RenderTargetBitmap((int)(w * 2), (int)(h * 2), 192, 192, PixelFormats.Pbgra32);
         bmp.Render(dv);

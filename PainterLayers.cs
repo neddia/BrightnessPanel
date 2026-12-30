@@ -32,25 +32,7 @@ sealed partial class Painter
                 double p = .55 * Fbm(u * .9, .3, ns + k, 3) + .55 * (1 - Math.Abs(2 * Fbm(u * 1.3, k, ns + 50 + k, 7) - 1)) - .35;
                 tops[x] = b - a * p * 1.7;
             }
-            if (k == n / 2 && find == "giant") Giant(tops, W * R(loc, .25, .75), b, Math.Min(H, W * 1.15) * .42, dark ? C.Lerp(ink, horizon, .22) : C.Lerp(horizon, C.Lerp(ink, veg, .5), .55));
-            if (pines && t > .45)
-            {
-                double u = 0, size = H * (.012 + .055 * Math.Pow((t - .45) / .55, 1.6)); var rr = new Random(ns + k * 17 + monitor);
-                var trees = new double[W]; Array.Copy(tops, trees, W);
-                while (u < W)
-                {
-                    u += size * (.12 + .32 * rr.NextDouble()); double h = size * (.5 + .8 * rr.NextDouble());
-                    if (Fbm((u / H + xOff) * 3, k * 3.1, ns + 90, 3) < .44) continue;
-                    double hw = h * .17; int x0 = Math.Max(0, (int)(u - hw)), x1 = Math.Min(W - 1, (int)(u + hw)); if (u >= W) break;
-                    double foot = tops[Math.Clamp((int)u, 0, W - 1)]; int tiers = h > 20 ? 7 : 4;
-                    for (int x = x0; x <= x1; x++)
-                    {
-                        double d = Math.Abs(x - u) / hw;   // branches: each tier flares out, then steps back in
-                        for (double q = 1; q >= 0; q -= h > 20 ? .01 : .04) { double w = (1 - q) * (.55 + .45 * ((1 - q) * tiers % 1)); if (d <= w + .03) { trees[x] = Math.Min(trees[x], foot - h * q); break; } }
-                    }
-                }
-                tops = trees;
-            }
+            if (k == n / 2 && find == "giant") Giant(W * R(loc, .25, .75), b, Math.Min(H, W * 1.15) * .44, dark ? .12 : .16, null);
             // each ridge darker than the one behind, sunk in mist at its foot
             var col = C.Lerp(C.Lerp(horizon, veg, .18), dark ? ink : veg * .62, Math.Pow(t, dark ? .7 : .9)); double sink = H * (.10 + .10 * t), ma = (1 - t * .75) * (dark ? .75 : .9);
             int kk = k, blur = Math.Max(1, (int)(H * .035)); var foot0 = new double[W];   // mist lies level, not in every notch
@@ -62,14 +44,28 @@ sealed partial class Painter
                 {
                     double c0 = Math.Clamp(y + 1 - tops[x], 0, 1); if (c0 <= 0) continue;
                     double d = y - foot0[x], roll = Fbm((x / (double)H + xOff) * 2.2 + kk, y / (double)H * 6, ns + 70 + kk, 4);
-                    var c = col * (1 + (roll - .5) * .16);
+                    double ru = (x / (double)H + xOff) * (2.6 + 1.2 * t) + kk * 5.1 + d / H * 1.5, rv = d / H * (1.7 + .8 * t), e = .02, n0 = Eroded(ru, rv, ns + 160 + kk, 5), slope = (Eroded(ru - e * Math.Sign(lx), rv, ns + 160 + kk, 5) - n0) / e * .5 + (Eroded(ru, rv - e, ns + 160 + kk, 5) - n0) / e * -.30;
+                    double li = Math.Clamp(-slope * .34, -.4, .45) * (.25 + .75 * Smooth(0, .6, t)); var c = li > 0 ? C.Lerp(col, dark ? C.Lerp(col, glow, .30) : C.Lerp(col, new(1, .99, .92), .55), li) : col * (1 + li * .55); c = c * (1 + (roll - .5) * .16);   // gullies and spurs
+                    c = C.Lerp(c, dark ? C.Lerp(col, glow, .35) : C.Lerp(col, white, .6), Smooth(H * .010, 0, y - tops[x]) * .16);   // light along the ridge
                     c = C.Lerp(c, Haze(x), Math.Clamp(Smooth(0, 1, d / sink) * ma * (.55 + .9 * roll), 0, 1));
                     if (c0 < 1) c = C.Lerp(At(x, y), c, c0);
                     Put(x, y, c, r); if (c0 > .5) sky[y * W + x] = false;
                 }
             });
+            if (pines && t > .30)
+            {
+                double size = H * (.012 + .085 * Math.Pow((t - .30) / .70, 1.7)); var rr = new Random(ns + k * 17 + monitor); var l = new List<Plant>(); var leaf = C.Lerp(col, dark ? ink : veg * .7, .55);
+                for (double q = 0; q < W; q += size * R(rr, .05, .20))
+                {
+                    if (Fbm((q / H + xOff) * 3, k * 3.1, ns + 90, 3) < .43) continue; double down = Math.Pow(rr.NextDouble(), 1.6), j = rr.NextDouble(), y = tops[Math.Clamp((int)q, 0, W - 1)] + size * (.10 + 1.5 * down), haze = Math.Clamp((1 - t) * .55 + .30 * down * (1 - t * .5), 0, .8); if (y > H + size * .5) continue;
+                    var lit = dark ? C.Lerp(leaf, glow, .10 + .08 * moonLit) : C.Lerp(leaf, new(.94, 1, .92), .30); l.Add(new() { X = q, Y = y, Z = 10 - down, H = size * (.6 + .75 * j), S = rr.Next(6), Flip = j > .5, Shade = C.Lerp(leaf * .62, Haze(q), haze), Lit = C.Lerp(lit, Haze(q), haze), Bark = C.Lerp(leaf * .8, Haze(q), haze), Snow = C.Lerp(snowLit, Haze(q), haze), Cover = winter > .72 && snowfall > 0 ? .8 : 0 });
+                }
+                if (l.Count > 0) { Plants(l, firs ??= Firs(), false); }
+            }
         }
     }
+    Sprite[]? firs;
+    Sprite[] Firs() { var s = new Sprite[6]; Parallel.For(0, 6, i => s[i] = Baked(i % 2 * 2, ns % 9999 + 300 + i)); return s; }
 
     // ---- cumulus banks ----
 
@@ -114,78 +110,6 @@ sealed partial class Painter
         }
     }
 
-    // ---- city ----
-
-    void City()
-    {
-        double shore = H * (portrait ? .80 : .82);
-        SkyRows(Yh); Stars();
-        double dens = R(place, .7, 1.3), tall = R(place, .75, 1.2) * (portrait ? .8 : 1);
-        for (int k = 0; k < 4; k++)
-        {
-            double t = k / 3.0; var r = new Random(ns + k * 101 + monitor * 7);
-            var body = dark ? C.Lerp(C.Lerp(horizon, mid, .35), ink * 1.4, Math.Pow(t, .6)) : C.Lerp(C.Lerp(horizon, cloudShade, .55), rockShade, Math.Pow(t, 1.1) * .9);
-            double u = H / 1440.0, foot = shore - (1 - t) * H * .012;
-            if (k == 2 && find == "giant") { }
-            Draw(g =>
-            {
-                double x = -R(r, 0, 60) * u;
-                while (x < W)
-                {
-                    double w = R(r, 34, 100) * u * (.6 + .5 * t), core = Math.Pow(Fbm((x / H + xOff) * 1.3, k * .7, ns + 120, 2), 1.7) * 2.1;
-                    double h = H * tall * (.05 + .42 * core * R(r, .35, 1)) * (1 - .38 * t), y0 = foot - h; int roof = r.Next(8);
-                    var c = body * R(r, .92, 1.08);
-                    using var b = new G2.LinearGradientBrush(new GD.PointF(0, (float)(y0 - 2)), new GD.PointF(0, (float)(foot + 2)), Col(c), Col(C.Lerp(c, mist, dark ? .30 * (1 - t * .6) : .55 * (1 - t * .5))));
-                    g.FillRectangle(b, (float)x, (float)y0, (float)w, (float)(h + 2));
-                    using var solid = new GD.SolidBrush(Col(c));
-                    // roofs: flat, stepped, slanted, spired, domed
-                    if (roof <= 1) { g.FillRectangle(solid, (float)(x + w * .2), (float)(y0 - h * .07), (float)(w * .6), (float)(h * .07 + 1)); if (roof == 0) g.FillRectangle(solid, (float)(x + w * .35), (float)(y0 - h * .13), (float)(w * .3), (float)(h * .07 + 1)); }
-                    else if (roof == 2) g.FillPolygon(solid, new[] { P(x, y0 + 1), P(x + w, y0 + 1), P(x + w, y0 - w * .45) });
-                    else if (roof == 3 && h > H * .12) { g.FillPolygon(solid, new[] { P(x + w * .1, y0 + 1), P(x + w * .9, y0 + 1), P(x + w * .5, y0 - w * .9) }); g.FillRectangle(solid, (float)(x + w * .5 - u), (float)(y0 - w * 1.7), (float)(2 * u), (float)(w)); if (dark) lamps.Add((x + w * .5, y0 - w * 1.7, 2.2 * u, new C(1, .25, .15), .9)); }
-                    else if (roof == 4) g.FillPie(solid, (float)(x + w * .1), (float)(y0 - w * .4), (float)(w * .8), (float)(w * .8), 180, 180);
-                    else if (roof == 5) { g.FillRectangle(solid, (float)(x + w * .7), (float)(y0 - 26 * u), (float)(1.6 * u), (float)(27 * u)); }
-                    // the side facing the sun
-                    using var edge = new GD.SolidBrush(Col(dark ? glow : new C(1, 1, 1), (dark ? .05 : .22) * (.4 + .6 * t))); double ew = w * .22;
-                    g.FillRectangle(edge, (float)(lx > 0 ? x + w - ew : x), (float)y0, (float)ew, (float)h);
-                    // windows
-                    double cw = 7 * u * (.7 + .5 * t), ch = 10 * u * (.7 + .5 * t), on = dark ? R(r, .10, .55) : .6; int kind = r.Next(3);
-                    if (k > 0)
-                        for (double wy = y0 + ch; wy < foot - ch; wy += ch)
-                            for (double wx = x + cw * .7; wx < x + w - cw; wx += cw)
-                            {
-                                double q = r.NextDouble(); if (q > on) continue;
-                                var wc = dark ? C.Lerp(accent, accent2, r.NextDouble()) : C.Lerp(top, new(1, 1, 1), r.NextDouble() * .7);
-                                using var wb = new GD.SolidBrush(Col(wc, dark ? (.30 + .70 * t) * (.35 + .65 * r.NextDouble()) : .10 + .20 * t));
-                                g.FillRectangle(wb, (float)wx, (float)wy, (float)(kind == 1 ? cw * .85 : cw * .5), (float)(ch * (kind == 2 ? .75 : .5)));
-                            }
-                    x += w * R(r, .75, 1.25) / dens;
-                }
-            });
-            // haze between the rows
-            Parallel.For((int)(shore - H * .5), (int)shore + 1, y =>
-            {
-                double f = Math.Pow(Math.Clamp((y - (shore - H * .5)) / (H * .5), 0, 1), 2) * (dark ? .26 : .34) * (1 - t); if (f <= 0) return;
-                var rr = new Random(y * 31 + k); for (int x = 0; x < W; x++) if (y >= 0) Put(x, y, C.Lerp(At(x, y), Haze(x), f), rr);
-            });
-        }
-        MarkSky(shore);
-        Lamps();
-        // the bay in front mirrors all of it
-        double calm = R(mood, .4, 1.2); var src = (byte[])px.Clone();
-        Parallel.For((int)shore, H, y =>
-        {
-            var r = new Random(ns ^ y * 104729); double t = (y - shore) / (H - shore), near = .15 + t;
-            for (int x = 0; x < W; x++)
-            {
-                double u = x / (double)H + xOff, s = (Fbm(u * 9 / near * .4, t * 9 / near, ns + 80, 4) - .5) + .6 * (Fbm(u * 60 / near * .3, t * 60 / near, ns + 81, 3) - .5);
-                double my = 2 * shore - y - t * H * .20 + s * H * .10 * calm * near; int mx = Math.Clamp((int)(x + s * H * .012), 0, W - 1), i = (Math.Clamp((int)my, 0, (int)shore - 1) * W + mx) * 4;
-                var c = C.Lerp(new C(src[i + 2] / 255.0, src[i + 1] / 255.0, src[i] / 255.0), water, .22 + .42 * t + s * .3);
-                if (showSun) { double d = (x - sunX) / (H * (.02 + .09 * t)); c = c + glow * (Math.Exp(-d * d) * Smooth(.05, .35, s) * (dark ? .4 * moonLit : .4)); }
-                Put(x, y, c * (1 - .3 * Math.Exp(-(y - shore) / (H * .003))), r);
-            }
-        });
-    }
-
     /// <summary>After drawing buildings: sky is only where nothing stands.</summary>
     void MarkSky(double to) => Parallel.For(0, H, y =>
     {
@@ -218,7 +142,8 @@ sealed partial class Painter
             double m = Fbm(u * .8, v * .8, ns + 9, 3) * 2.4 + .25 * fold + n; int i = (int)Math.Floor(m * 2); double f = m * 2 - i;
             var c = C.Lerp(fields[((i % 6) + 6) % 6], fields[((i + 1) % 6 + 6) % 6], Smooth(0, 1, f));
             c = c * (dark ? .30 + 1.05 * dif : .62 + .48 * dif) + glow * (sp * (dark ? .16 : .22));
-            c = c * (1 + (Fbm(n * 260, (u + v) * 3, ns + 10, 2) - .5) * .05);   // threads
+            double fine = Math.Sin(ph * 5 + 6 * Fbm(u * 2, v * 2, ns + 15, 3)); c = c * (1 + .045 * fine * (1 - sp)); c = c + glow * (Math.Pow(Math.Clamp((sx * lx * .9 - sy * .2 + .55) * nz, 0, 1), 40) * (dark ? .10 : .16));   // small pleats, a second gleam
+            c = c * (1 + (Fbm(n * 260, (u + v) * 3, ns + 10, 2) - .5) * .07 + (Fbm(x * .9, y * .12, ns + 16, 2) + Fbm(x * .12, y * .9, ns + 17, 2) - 1) * .035);   // threads and weave
             Put(x, y, c, r);
         }
     }
@@ -227,8 +152,8 @@ sealed partial class Painter
 
     void PaperCut()
     {
-        int n = 6 + place.Next(4), motif = place.Next(3); double start = R(place, .30, .45), wav = R(place, .8, 1.6);
-        double cx = R(loc, .2, .8) * W, cy = H * R(place, .22, .34), cr = Math.Min(W, H) * R(place, .10, .17); int rings = 2 + place.Next(3);
+        int n = 6 + place.Next(4), motif = place.Next(2); double start = R(place, .30, .45), wav = R(place, .8, 1.6);
+        double cx = R(loc, .2, .8) * W, cy = H * R(place, .22, .34), cr = Math.Min(W, H) * R(place, .10, .17); int rings = 2 + place.Next(3); if (!sunHere) cx = -9.0 * W;   // the sun is on another screen
         var tops = new double[n, W];
         for (int k = 0; k < n; k++)
         {
@@ -237,11 +162,24 @@ sealed partial class Painter
             {
                 double u = (x / (double)H + xOff) * wav * (1 + .3 * t) + off, p;
                 if (motif == 0) p = Math.Sin(u * 2.6) * .6 + Math.Sin(u * 5.1 + k) * .25 + (Fbm(u, k, ns, 2) - .5);   // hills
-                else if (motif == 1) { double q = u * 1.7 - Math.Floor(u * 1.7), pk = .5 + .8 * Hash((int)Math.Floor(u * 1.7), k, ns); p = (1 - Math.Abs(q - .5) * 2) * pk * 1.9 - .7 + .10 * (Fbm(u * 12, k, ns, 3) - .5); }   // peaks
-                else { double q = u * 2.2 - Math.Floor(u * 2.2); p = Math.Sqrt(Math.Max(0, 1 - (2 * q - 1) * (2 * q - 1))) * (1 + .5 * Hash((int)Math.Floor(u * 2.2), k, ns)) - .6; }   // scallops, like waves or clouds
+                else { double q = u * 1.7 - Math.Floor(u * 1.7), pk = .5 + .8 * Hash((int)Math.Floor(u * 1.7), k, ns); p = (1 - Math.Abs(q - .5) * 2) * pk * 1.9 - .7 + .10 * (Fbm(u * 12, k, ns, 3) - .5); }   // peaks
                 tops[k, x] = b - a * p;
             }
         }
+            for (int k = 1; k < n; k++)
+            {   // little trees and houses cut along the edge of some sheets
+                var pr = new Random(ns + k * 53 + monitor * 7); if (pr.NextDouble() < .35) continue; double sz = H * (.030 + .045 * k / n); var edge = new double[W]; for (int x = 0; x < W; x++) edge[x] = tops[k, x];
+                for (double at = -sz; at < W + sz; at += sz * R(pr, .35, 2.6))
+                {
+                    if (Fbm(at / H * 2.5 + xOff + k * 7, 2, ns + 57, 2) < .47) continue; double hh = sz * R(pr, .8, 1.5), foot = edge[Math.Clamp((int)at, 0, W - 1)] + sz * .06; bool house = pr.NextDouble() < .13, round = pr.NextDouble() < .3; double hw = house ? hh * .36 : round ? hh * .30 : hh * .27;
+                    for (int x = Math.Max(0, (int)(at - hw)); x < Math.Min(W, at + hw); x++)
+                    {
+                        double q = Math.Abs(x - at) / hw, up;
+                        if (house) up = hh * .42 + hh * .34 * (1 - q); else if (round) up = hh * .62 + hh * .32 * Math.Sqrt(Math.Max(0, 1 - q * q)); else { up = 0; for (int tier = 0; tier < 3; tier++) { double tw = 1 - tier * .24, lo_ = .18 + tier * .24; if (q < tw) up = Math.Max(up, hh * (lo_ + .40 * (1 - q / tw))); } }
+                        tops[k, x] = Math.Min(tops[k, x], foot - up);
+                    }
+                }
+            }
         double soft = H * .020, drop = H * .010; int sx = (int)(-Math.Sign(lx) * H * .008);
         Parallel.For(0, H, y =>
         {
@@ -270,7 +208,7 @@ sealed partial class Painter
                 }
                 var col = Layer(k);
                 if (k >= 0) { double a = y + 1 - tops[k, x]; if (a < 1) col = C.Lerp(Layer(k - 1), col, Math.Clamp(a, 0, 1)); }
-                col = col * (1 + (Fbm(x * .35, y * .35, ns + 12, 3) - .5) * (dark ? .12 : .045));   // paper grain
+                double fib = Fbm(x * .35, y * .35, ns + 12, 3) - .5 + .7 * (Fbm(x * .045 + k * 9, y * .32, ns + 18 + k, 3) - .5) + .8 * (Fbm(x / (double)H * 4 + k * 5, y / (double)H * 4, ns + 19, 3) - .5); col = col * (1 + fib * (dark ? .14 : .065));   // paper grain
                 Put(x, y, col, r); sky[y * W + x] = k < 0 && d > cr * (1 + rings * .62);
             }
         });

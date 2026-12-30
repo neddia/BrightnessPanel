@@ -47,8 +47,10 @@ static class OnlineWallpaper
     }
 
     static readonly string StoreFile = Path.Combine(Settings.Dir, "online-wallpapers.json");
-    static readonly object gate = new();
+    static readonly object gate = new();       // the store and what's being picked; held while previews are fetched: never take it on the UI thread
+    static readonly object loadGate = new();   // only held while the store file is read
     static Store? store;
+    static volatile Dictionary<string, Credit>? credits;   // a copy of store.Files, replaced and never changed, for the panel
     static readonly HttpClient http = MakeClient();
     static DateTime lastFailure;
 
@@ -61,7 +63,12 @@ static class OnlineWallpaper
     /// itself refuses (up to 6 hours), so many copies of the app don't keep knocking on a site that is struggling.</summary>
     static TimeSpan Pause => TimeSpan.FromMinutes(refusals == 0 ? 10 : Math.Min(360, 10 * Math.Pow(2, refusals - 1)));
     public static bool RetryDue => lastFailure != default && DateTime.Now - lastFailure > Pause;
-    static void Failed(HttpRequestException? ex) { lastFailure = DateTime.Now; refusals = ex?.StatusCode != null ? Math.Min(refusals + 1, 10) : 0; }
+    static void Failed(HttpRequestException? ex)
+    {
+        bool again = DateTime.Now - lastFailure < TimeSpan.FromSeconds(30);   // the other monitor's download, failing along with this one
+        lastFailure = DateTime.Now;
+        if (!again) refusals = ex?.StatusCode != null ? Math.Min(refusals + 1, 10) : 0;
+    }
 
     /// <summary>This one picture is gone. Anything else (403, 429, 5xx) is about the site, not the picture.</summary>
     static bool Gone(HttpRequestException ex) => ex.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone;
@@ -77,11 +84,20 @@ static class OnlineWallpaper
 
     static Store Load()
     {
-        if (store != null) return store;
+        lock (loadGate)
+        {
+            if (credits == null) { store = ReadStore(); credits = new(store.Files); }
+            return store!;
+        }
+    }
+
+    static Store ReadStore()
+    {
+        Store? store = null;
         try { if (File.Exists(StoreFile)) store = JsonSerializer.Deserialize<Store>(File.ReadAllText(StoreFile)); }
-        catch (Exception ex) { Log.Write("online wallpaper: store unreadable, starting over: " + ex.Message); }
+        catch (Exception ex) { Log.Error("online wallpaper: store unreadable, starting over", ex); }
         if (store != null && store.Version != StoreVersion) store = new Store { Used = store.Used, Files = store.Files, Look = store.Look, Bad = store.Bad };
-        return store ??= new Store { Version = StoreVersion };
+        return store ?? new Store { Version = StoreVersion };
     }
 
     static void SaveStore()
@@ -93,105 +109,190 @@ static class OnlineWallpaper
             File.WriteAllText(tmp, JsonSerializer.Serialize(store));
             File.Move(tmp, StoreFile, true);
         }
-        catch (Exception ex) { Log.Write("online wallpaper: " + ex.Message); }
+        catch (Exception ex) { Log.Error("online wallpaper", ex); }
     }
 
-    /// <summary>Title, artist and source page of a picture this made.</summary>
+    /// <summary>Title, artist and source page of a picture this made. Doesn't wait for downloads, so the panel can
+    /// open during one.</summary>
     public static Credit? CreditFor(string file)
     {
-        lock (gate) return Load().Files.TryGetValue(Path.GetFileName(file), out var c) ? c : null;
+        if (credits == null) Load();
+        return credits!.TryGetValue(Path.GetFileName(file), out var c) ? c : null;
     }
 
+    static readonly HashSet<string> taken = new();   // being downloaded for another monitor right now
+
     /// <summary>Picks, downloads, crops and saves a picture for one monitor. False if it couldn't
-    /// (no network, or nothing suitable); the caller paints one instead.</summary>
-    public static bool Make(DateTime date, bool dark, int reroll, int monitor, int W, int H, string path, bool remember = true)
+    /// (no network, or nothing suitable); the caller paints one instead. Monitors can be done side by side: only the
+    /// picking goes one at a time.</summary>
+    public static bool Make(DateTime date, bool dark, int reroll, int monitor, int W, int H, string path, bool remember = true, Action<string, double?>? report = null)
     {
-        lock (gate)
+        string want = dark ? "night" : "day";
+        string slot = $"{date:yyyy-MM-dd}|{want}|{reroll}|{monitor}";
+        int measured = 0;
+        while (true)
         {
-            if (lastFailure != default && !RetryDue) return false;   // just failed: don't ask again for the next monitor
-            var s = Load();
+            Item? it = null;
             try
             {
-                if (s.Items.Count < 50) Refresh(s);   // first time: nothing to pick from yet
-                else if (DateTime.Now - s.Fetched > TimeSpan.FromDays(30) && !refreshing)
+                report?.Invoke("choosing a picture", null);
+                lock (gate)
                 {
-                    refreshing = true;   // monthly: pick from the old list meanwhile
-                    Task.Run(() =>
+                    if (lastFailure != default && !RetryDue) return false;   // just failed: don't ask again for the next monitor
+                    var s = Load();
+                    if (!Listed(s)) return false;
+                    it = Choose(s, want, slot, W, H, ref measured);
+                    if (it == null)
                     {
-                        try { var (items, whole) = Collect(); lock (gate) { Adopt(s, items, whole); SaveStore(); } }
-                        catch (Exception ex) { Log.Write("online wallpaper: list refresh failed: " + ex.Message); }
-                        finally { refreshing = false; }
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Write("online wallpaper: list refresh failed: " + ex.Message);
-                if (s.Items.Count == 0) { Failed(ex as HttpRequestException); return false; }
-            }
-
-            string want = dark ? "night" : "day";
-            string slot = $"{date:yyyy-MM-dd}|{want}|{reroll}|{monitor}";
-            var order = s.Items
-                .Where(i => (!dark || i.Night) && Fits(i, W, H, .36, 2.05) && !s.Bad.Contains(i.Id)
-                            && (!s.Look.TryGetValue(i.Id, out var lk) || Kind(lk) == want))
-                // unused ones first; once a small pool (the portrait monitor's) runs out, the longest-unused come back
-                .OrderBy(i => s.Used.TryGetValue(i.Id, out var u) ? u : "")
-                // a good fit first; a tighter crop or softer picture before repeating one
-                .ThenBy(i => Fits(i, W, H, .55, 1.3) ? 0 : 1)
-                .ThenBy(i => Hash(slot + "|" + i.Id))
-                .ToList();
-
-            int measured = 0;
-            for (int n = 0; n < order.Count; n++)
-            {
-                var it = order[n];
-                try
-                {
-                    if (!s.Look.TryGetValue(it.Id, out var look))
-                    {
-                        // fetch the previews of this and the next few unmeasured ones at once
-                        if (measured >= 48) break;
-                        var batch = order.Skip(n).Where(x => !s.Look.ContainsKey(x.Id)).Take(6).ToList();
-                        measured += batch.Count;
-                        var got = Task.WhenAll(batch.Select(b => Task.Run(() => Preview(b.Thumb)))).GetAwaiter().GetResult();
-                        for (int k = 0; k < batch.Count; k++)
-                            if (got[k] is { } bytes)
-                                try { s.Look[batch[k].Id] = Measure(bytes); } catch { s.Bad.Add(batch[k].Id); }
-                            else s.Bad.Add(batch[k].Id);
-                        if (!s.Look.TryGetValue(it.Id, out look)) continue;
+                        SaveStore();
+                        Log.Write($"online wallpaper: nothing suitable for {want} {W}x{H} (measured {measured})");
+                        return false;
                     }
-                    if (Kind(look) != want) continue;
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    SaveCropped(Get(FullFor(it, W, H)), W, H, path);
+                    taken.Add(it.Id);
+                }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                report?.Invoke("downloading", 0);
+                var data = Get(FullFor(it, W, H), report == null ? null : p => report("downloading", p));
+                report?.Invoke("fitting it to the screen", null);
+                SaveCropped(data, W, H, path);
+                lock (gate)
+                {
+                    var s = Load();
                     if (remember)
                     {
                         s.Used[it.Id] = $"{date:yyyy-MM-dd}";
                         s.Files[Path.GetFileName(path)] = new Credit { Title = it.Title, By = it.Credit, Page = it.Page };
                     }
                     foreach (var f in s.Files.Keys.Where(f => !File.Exists(Path.Combine(WallpaperMaker.Folder, f))).ToList()) s.Files.Remove(f);
+                    credits = new(s.Files);
                     SaveStore();
-                    Log.Write($"online wallpaper: {Path.GetFileName(path)} = \"{it.Title}\" ({it.Credit}) in {sw.ElapsedMilliseconds} ms after measuring {measured}");
-                    return true;
                 }
-                catch (HttpRequestException ex) when (Gone(ex))
-                {
-                    Log.Write($"online wallpaper: {it.Id}: {ex.Message}");
-                    s.Bad.Add(it.Id);   // gone from the source
-                }
-                catch (HttpRequestException ex) { Log.Write("online wallpaper: download failed: " + ex.Message); Failed(ex); SaveStore(); return false; }
-                catch (TaskCanceledException) { Log.Write("online wallpaper: download timed out"); Failed(null); SaveStore(); return false; }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // The disk is full or Windows guards the folder: no other picture would do better.
-                    Log.Write("online wallpaper: couldn't save: " + ex.Message); Failed(null); return false;
-                }
-                catch (Exception ex) { Log.Write($"online wallpaper: {it.Id}: {ex.Message}"); s.Bad.Add(it.Id); }
+                Log.Write($"online wallpaper: {Path.GetFileName(path)} = \"{it.Title}\" ({it.Credit}) in {sw.ElapsedMilliseconds} ms after measuring {measured}");
+                return true;
             }
-            SaveStore();
-            Log.Write($"online wallpaper: nothing suitable for {want} {W}x{H} (measured {measured} of {order.Count})");
-            return false;
+            catch (HttpRequestException ex) when (Gone(ex) && it != null)
+            {
+                Log.Write($"online wallpaper: {it.Id}: {ex.Message}");
+                lock (gate) Load().Bad.Add(it.Id);   // gone from the source: pick another
+            }
+            catch (HttpRequestException ex) { Log.Write("online wallpaper: download failed: " + ex.Message); lock (gate) { Failed(ex); SaveStore(); } return false; }
+            catch (OperationCanceledException) { Log.Write("online wallpaper: download timed out"); lock (gate) { Failed(null); SaveStore(); } return false; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The connection broke off, the disk is full or Windows guards the folder: no other picture would do better.
+                Log.Write("online wallpaper: couldn't download or save: " + ex.Message); lock (gate) Failed(null); return false;
+            }
+            catch (Exception ex) when (it != null) { Log.Error($"online wallpaper: {it.Id}", ex); lock (gate) Load().Bad.Add(it.Id); }
+            finally { if (it != null) lock (gate) taken.Remove(it.Id); }
         }
+    }
+
+    /// <summary>Makes sure there's a list to pick from. Call under gate.</summary>
+    static bool Listed(Store s)
+    {
+        try
+        {
+            if (s.Items.Count < 50) Refresh(s);   // first time: nothing to pick from yet
+            else if (DateTime.Now - s.Fetched > TimeSpan.FromDays(30) && !refreshing)
+            {
+                refreshing = true;   // monthly: pick from the old list meanwhile
+                Task.Run(() =>
+                {
+                    try { var (items, whole) = Collect(); lock (gate) { Adopt(s, items, whole); SaveStore(); } }
+                    catch (Exception ex) { Log.Write("online wallpaper: list refresh failed: " + ex.Message); }
+                    finally { refreshing = false; }
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Write("online wallpaper: list refresh failed: " + ex.Message);
+            if (s.Items.Count == 0) { Failed(ex as HttpRequestException); return false; }
+        }
+        return true;
+    }
+
+    /// <summary>What to use next, best first. Those not measured yet are among them. Call under gate.</summary>
+    static List<Item> Order(Store s, string want, string slot, int W, int H) => s.Items
+        .Where(i => (want == "day" || i.Night) && Fits(i, W, H, .36, 2.05) && !s.Bad.Contains(i.Id) && !taken.Contains(i.Id)
+                    && (!s.Look.TryGetValue(i.Id, out var lk) || Kind(lk) == want))
+        // unused ones first; once a small pool (the portrait monitor's) runs out, the longest-unused come back
+        .OrderBy(i => s.Used.TryGetValue(i.Id, out var u) ? u : "")
+        // a good fit first; a tighter crop or softer picture before repeating one
+        .ThenBy(i => Fits(i, W, H, .55, 1.3) ? 0 : 1)
+        .ThenBy(i => s.Look.ContainsKey(i.Id) ? 0 : 1)   // known to be right: no waiting while others are looked at
+        .ThenBy(i => Hash(slot + "|" + i.Id))
+        .ToList();
+
+    static Item? Choose(Store s, string want, string slot, int W, int H, ref int measured)
+    {
+        var order = Order(s, want, slot, W, H);
+        for (int n = 0; n < order.Count; n++)
+        {
+            if (!s.Look.TryGetValue(order[n].Id, out var look))
+            {
+                if (measured >= 48) continue;   // enough looking: one that was used before, then
+                // fetch the previews of this and the next few unmeasured ones at once
+                var batch = order.Skip(n).Where(x => !s.Look.ContainsKey(x.Id) && !s.Bad.Contains(x.Id)).Take(6).ToList();
+                measured += batch.Count;
+                Note(s, batch, Previews(batch));
+                if (!s.Look.TryGetValue(order[n].Id, out look)) continue;
+            }
+            if (Kind(look) == want) return order[n];
+        }
+        return null;
+    }
+
+    static byte[]?[] Previews(List<Item> batch) => Task.WhenAll(batch.Select(b => Task.Run(() => Preview(b.Thumb)))).GetAwaiter().GetResult();
+
+    static void Note(Store s, List<Item> batch, byte[]?[] got)
+    {
+        for (int k = 0; k < batch.Count; k++)
+            if (got[k] is { } bytes)
+                try { s.Look[batch[k].Id] = Measure(bytes); } catch { s.Bad.Add(batch[k].Id); }
+            else s.Bad.Add(batch[k].Id);
+    }
+
+    static int lookingAhead;
+
+    /// <summary>In the background, once nobody is waiting: measures enough previews that the next few day and night
+    /// pictures can be picked without looking at any first. Small downloads (about 25 KB each), a few at a time.</summary>
+    public static void LookAhead(IEnumerable<(int W, int H)> sizes)
+    {
+        if (Interlocked.Exchange(ref lookingAhead, 1) == 1) return;
+        var all = sizes.Distinct().ToList();
+        Task.Run(() =>
+        {
+            int looked = 0;
+            try
+            {
+                foreach (var (W, H) in all)
+                    foreach (var want in new[] { "day", "night" })
+                        for (int round = 0; round < 6; round++)
+                        {
+                            Thread.Sleep(1000);
+                            Store s; List<Item> batch;
+                            lock (gate)
+                            {
+                                if (lastFailure != default) return;
+                                s = Load();
+                                var order = Order(s, want, "", W, H);
+                                if (order.Take(3).All(i => s.Look.ContainsKey(i.Id))) break;
+                                batch = order.Where(i => !s.Look.ContainsKey(i.Id)).Take(6).ToList();
+                            }
+                            var got = Previews(batch);
+                            lock (gate) { Note(s, batch, got); SaveStore(); }
+                            looked += batch.Count;
+                        }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException) { Log.Write("online wallpaper: looking ahead: " + ex.Message); }
+            catch (Exception ex) { Log.Error("online wallpaper: looking ahead", ex); }
+            finally
+            {
+                if (looked > 0) Log.Write($"online wallpaper: looked ahead at {looked} previews");
+                Interlocked.Exchange(ref lookingAhead, 0);
+            }
+        });
     }
 
     // ---------------- choosing ----------------
@@ -280,9 +381,11 @@ static class OnlineWallpaper
         catch (HttpRequestException ex) when (Gone(ex)) { return null; }
     }
 
+    static readonly int fakeSlow = int.TryParse(Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_SLOW"), out var ms) ? ms : 0;   // for testing: waits this long after each part of a download
+
     /// <summary>Calls to a site's search API go at least half a second apart (both sites ask for that);
     /// picture downloads don't wait. Waits and retries when asked to slow down.</summary>
-    static byte[] Get(string url)
+    static byte[] Get(string url, Action<double>? progress = null)
     {
         bool api = url.Contains("/api");
         var host = new Uri(url).Host;
@@ -300,7 +403,8 @@ static class OnlineWallpaper
                 }
                 if (wait > TimeSpan.Zero) Thread.Sleep(wait);
             }
-            using var r = http.GetAsync(url).GetAwaiter().GetResult();
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));   // for all of it: the client's own limit stops counting at the headers
+            using var r = http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, limit.Token).GetAwaiter().GetResult();
             if ((int)r.StatusCode == 429 && attempt < 3)
             {
                 var after = r.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(5 * (attempt + 1));
@@ -308,7 +412,16 @@ static class OnlineWallpaper
                 // asked to wait longer than that: give up for now, Pause takes over
             }
             r.EnsureSuccessStatusCode();
-            return r.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            using var from = r.Content.ReadAsStreamAsync(limit.Token).GetAwaiter().GetResult();
+            long size = r.Content.Headers.ContentLength ?? 0;
+            var all = new MemoryStream((int)Math.Clamp(size, 0, 64 << 20)); var part = new byte[81920]; double told = 0;
+            for (int n; (n = from.ReadAsync(part, limit.Token).AsTask().GetAwaiter().GetResult()) > 0;)
+            {
+                all.Write(part, 0, n);
+                if (progress != null && fakeSlow > 0) Thread.Sleep(fakeSlow);
+                if (progress != null && size > 0 && (double)all.Length / size is var done && done - told >= .03) progress(told = done);
+            }
+            return all.ToArray();
         }
     }
 

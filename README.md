@@ -27,7 +27,7 @@ If you want it darker than the monitor can go, keep sliding left. Below 0 it low
 
 With the day/night theme on, you get a new pair of wallpapers every day, sized for each monitor. They start out as photos and paintings from online. You can also use two pictures of your own.
 
-Or choose **Generated**, and the app paints them on your PC. Each day is a new place, light and blue by day, and the same place in the dark with no blue at night. There are 12 kinds of scene, with the real moon phase and season, and something to spot in most of them. Some are rare, and a few dates have a surprise.
+Or choose **Generated**, and the app paints them on your PC. Each day is a new place, light and blue by day, and the same place in the dark with no blue at night. In every picture one thing is impossible, and the rest of the world has had to live with it: a teapot the size of a hill with a town grown around it, a flock of top hats, a duck with stairs up its side. Often something is going on: it's being hauled by horses, raining from a cloud, crashing, chased by something else. Nobody drew these. The app makes them up from rules about what can be hollow, heavy, climbed or lived in, then finds a spot to look from where you can tell what it is. With more than one monitor, all of them are in the same place, and each has its own strange thing. The moon is in its real phase. Holidays have rules of their own: Christmas, Halloween, New Year, Valentine's Day, Easter, Independence Day and Thanksgiving bring their own things, colors and decorations, and on nights when a real meteor shower peaks you see it.
 
 ## Install
 
@@ -36,6 +36,12 @@ Or choose **Generated**, and the app paints them on your PC. Each day is a new p
 3. Enter your ZIP code so it knows when the sun sets. Outside the US, choose **Not in the US?** to use Windows location.
 
 It's made for 64-bit Windows 10 and 11, and has mostly been tested on Windows 11.
+
+### Updates
+
+The app looks for a new version on the Releases page when it starts and once a day. When there is one, the panel offers it, and nothing is downloaded until you click **Update**. It then checks the download against GitHub's SHA-256 checksum, closes, and reopens as the new version. Your settings stay. If the new version won't start, the old one is put back.
+
+To check yourself or stop the daily check, open **Settings** at the bottom of the panel. Version 1.0.0 doesn't have this, so replace it by hand once.
 
 ### If Windows shows a warning
 
@@ -59,13 +65,14 @@ Turn it off before you turn on night color here, so your screens aren't tinted t
 
 ### Remove it
 
-Right-click the icon by the clock, turn off **Start with Windows** and **Show in Start menu**, and choose **Quit**. Then delete the file. Settings are in `%LOCALAPPDATA%\Brightness`, and wallpapers are in `Pictures\Daily wallpapers`.
+Open **Settings** at the bottom of the panel, turn off **Start with Windows** and **Show in Start menu**, and choose **Quit**. Then delete the file. Settings are in `%LOCALAPPDATA%\Brightness`, and wallpapers are in `Pictures\Daily wallpapers`.
 
 ## Privacy
 
 - There are no accounts, ads or tracking.
 - Your ZIP code stays on your PC. It's looked up in a list inside the app.
 - **Use this PC's location** asks Windows, which may look it up online through Microsoft.
+- Checking for updates asks GitHub for the newest version, and GitHub sees your IP address. You can turn the daily check off in **Settings**.
 - With the day/night theme on, wallpapers are downloaded from Wikimedia Commons and the Cleveland Museum of Art, which see your IP address as any website would. Choose **Generated** to make them on your PC instead, or **My pictures** to use your own.
 
 ## Build it yourself
@@ -82,6 +89,7 @@ If Brightness Panel is useful to you, you can [leave a tip on Ko-fi](https://ko-
 
 ## Credits
 
+- People, animals and props in the generated wallpapers: 3D models by Quaternius, Kenney, Kay Lousberg, CreativeTrio and hat_my_guy, all released to the public domain (CC0). They're listed in [tools/models](tools/models/README.md).
 - ZIP code positions: US Census Bureau, 2025 Gazetteer Files.
 - Online wallpapers: photographers on Wikimedia Commons, and the Cleveland Museum of Art's open access collection. The panel names each picture's maker and license, and links to its page.
 

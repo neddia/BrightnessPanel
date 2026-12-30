@@ -118,7 +118,7 @@ static class Ddc
                     if (e[o] == 0 && e[o + 1] == 0 && e[o + 3] == 0xFC)
                         return Encoding.ASCII.GetString(e, o + 5, 13).Split('\n')[0].Trim();
         }
-        catch (Exception ex) { Log.Write("EDID: " + ex.Message); }
+        catch (Exception ex) { Log.Error("EDID", ex); }
         return LaptopPanel.Is(LaptopPanel.Id(path)) ? "Built-in screen" : p[1];   // laptop screens usually have no name
     }
 

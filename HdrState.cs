@@ -41,7 +41,7 @@ static class HdrState
                 if (hdr || fake == "all" || fake == name.device) on.Add(name.device);
             }
         }
-        catch (Exception ex) { Log.Write("hdr: " + ex.Message); }
+        catch (Exception ex) { Log.Error("hdr", ex); }
         return on;
     }
 

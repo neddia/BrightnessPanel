@@ -115,7 +115,7 @@ sealed class ThemeSwitch
     {
         if (Hold != null && DateTime.Now >= holdUntil) { Hold = null; Changed?.Invoke(); }
         if (S.ThemeOn && WantDark is bool d && d != applied) Run(d, false);
-        else if (S.ThemeOn && S.WallDaily && S.WallOnline && WallpaperMaker.RetryDue && !busy) Repair();   // a download failed earlier (no network yet after wake)
+        else if (S.ThemeOn && S.ThemeWallpaper && S.WallDaily && S.WallOnline && WallpaperMaker.RetryDue && !busy) Repair();   // a download failed earlier (no network yet after wake)
     }
 
     /// <summary>After wake, unlock or start: fix whatever isn't right.</summary>
@@ -150,7 +150,15 @@ sealed class ThemeSwitch
             var date = WallpaperMaker.PictureDate(dark, DateTime.Now); WallpaperMaker.South = S.Latitude < 0;
             int rr = Reroll(date);
             Dictionary<string, string>? map = null;
-            Dictionary<string, string> Map() => map ??= WallpaperMaker.Ensure(date, dark, rr, WallpaperMaker.Monitors(), S.WallOnline);
+            Exception? cant = null;   // making them failed: say so again rather than paint for minutes at every check
+            Dictionary<string, string> Map()
+            {
+                if (map != null) return map;
+                if (cant != null) throw new InvalidOperationException("the pictures couldn't be made", cant);
+                var mons = WallpaperMaker.Monitors();
+                try { return map = WallpaperMaker.Ensure(date, dark, rr, mons, S.WallOnline); }
+                catch (Exception ex) { cant = ex; throw; }
+            }
             parts.Add(new("wallpaper", () => IsWallpapers(Map()), () => SetWallpapers(Map())));
         }
         else
@@ -238,7 +246,7 @@ sealed class ThemeSwitch
                 foreach (var p in wrong)
                 {
                     if ((!force || attempt > 0) && Superseded()) return;   // "Fix now" gets its full first pass
-                    try { p.Set(); } catch (Exception ex) { Log.Write($"theme: {p.Name}: {ex.Message}"); }
+                    try { p.Set(); } catch (Exception ex) { Log.Error($"theme: {p.Name}", ex); }
                     if (attempt == 0) set.Add(p.Name);
                     else Log.Write($"theme: {p.Name} didn't stick, setting it again");
                 }
@@ -252,7 +260,7 @@ sealed class ThemeSwitch
                    : set.Count > 0 ? $"{mode} at {DateTime.Now:t}: set {string.Join(", ", set)}."
                    : $"{mode}: everything already matches.";
         }
-        catch (Exception ex) { Log.Write("theme: " + ex); Result = "Error: " + ex.Message; }
+        catch (Exception ex) { Log.Error("theme", ex); Result = "Error: " + ex.Message; }
     }
 
     static bool Safe(Func<bool> f) { try { return f(); } catch { return false; } }
@@ -357,25 +365,30 @@ sealed class ThemeSwitch
     /// <summary>The pictures couldn't be saved a moment ago (disk full, or Windows guards the Pictures folder). Without
     /// this the panel would paint them again and again, since it asks for any that are missing each time it's drawn.</summary>
     public bool PaintFailed => DateTime.Now - paintFailed < TimeSpan.FromMinutes(10);
+    /// <summary>The user asked for pictures: try again now.</summary>
+    public void ForgetPaintFailure() => paintFailed = default;
 
-    /// <summary>Gets today's day and night pictures in the background (for the panel's previews).</summary>
-    public void PaintAhead(Action? done = null, Action? progress = null)
+    /// <summary>Gets today's day or night pictures in the background (for the panel's previews). Done is always called
+    /// afterwards, unless this returns false.</summary>
+    public bool MakePair(bool dark, Action done)
     {
-        if (!S.WallDaily || S.NoSave) return;
+        if (!S.ThemeWallpaper || !S.WallDaily || S.NoSave && Environment.GetEnvironmentVariable("BRIGHTNESS_PICTURES") == null) return false;
         WallpaperMaker.South = S.Latitude < 0;
-        List<WallpaperMaker.Mon> mons;
-        try { mons = WallpaperMaker.Monitors(); } catch (Exception ex) { Log.Write("wallpaper: " + ex.Message); return; }
-        var (dd, nd) = PreviewDates();
-        Task.Run(() =>
+        var (dd, nd) = PreviewDates(); var date = dark ? nd : dd; int rr = Reroll(date); bool online = S.WallOnline;
+        var th = new Thread(() =>
         {
-            bool ok = mons.Count > 0;
-            foreach (var (dark, date) in new[] { (false, dd), (true, nd) })
+            bool ok = false;
+            try
             {
-                try { WallpaperMaker.Ensure(date, dark, Reroll(date), mons, S.WallOnline); } catch (Exception ex) { ok = false; Log.Write("wallpaper: " + ex.Message); }
-                if (!dark && progress != null) app.Dispatcher.BeginInvoke(progress);   // show the day pair as soon as it's ready
+                var mons = WallpaperMaker.Monitors();
+                if (mons.Count > 0) { WallpaperMaker.Ensure(date, dark, rr, mons, online); ok = true; }
             }
-            app.Dispatcher.BeginInvoke(() => { paintFailed = ok ? default : DateTime.Now; Changed?.Invoke(); done?.Invoke(); });
-        });
+            catch (Exception ex) { Log.Error("wallpaper", ex); }
+            app.Dispatcher.BeginInvoke(() => { paintFailed = ok ? default : DateTime.Now; Changed?.Invoke(); done(); });
+        }) { IsBackground = true, Name = "wallpaper" };
+        th.SetApartmentState(ApartmentState.STA);   // its own thread: Windows refuses the wallpaper interface to the panel's at times
+        th.Start();
+        return true;
     }
 
     // When each painted picture was last put up. A picture repainted under the same name after that
@@ -467,7 +480,7 @@ sealed class ThemeSwitch
                 Log.Write($"theme: imported from Auto Dark Mode: accent {S.AccentDay}/{S.AccentNight}, pointer {S.PointerDay}/{S.PointerNight}, offsets +{S.LightOffsetMin}/+{S.DarkOffsetMin} min");
             }
         }
-        catch (Exception ex) { Log.Write("theme: Auto Dark Mode import: " + ex.Message); }
+        catch (Exception ex) { Log.Error("theme: Auto Dark Mode import", ex); }
         S.Save();
     }
 

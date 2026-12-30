@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <StartupObject>Brightness.Program</StartupObject>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
@@ -11,15 +12,20 @@
     <AssemblyName>BrightnessPanel</AssemblyName>
     <AssemblyTitle>Brightness Panel</AssemblyTitle>
     <Product>Brightness Panel</Product>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- Its measuring slows down the first pictures painted, and few are ever painted in one run. -->
+    <TieredPGO>false</TieredPGO>
     <DebugType>none</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="zips.bin" LogicalName="zips.bin" />
+    <EmbeddedResource Include="models.bin" LogicalName="models.bin" />
+    <!-- The painter before Worlds, set aside. -->
+    <Compile Remove="Painter*.cs;Recipe.cs;Saga.cs" />
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>

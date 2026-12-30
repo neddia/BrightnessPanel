@@ -18,28 +18,55 @@ public partial class App : Application
     internal NightColor Night = null!;
     internal AutoBrightness Auto = null!;
     internal ThemeSwitch Theme = null!;
+    internal Updater Updater = null!;
     DispatcherTimer? rescanTimer, saveTimer;
-    DateTime flyoutHidden;
+
+    bool live;                       // this copy runs the monitors (not a test run, nor one that only passes a message on)
+    string? startError;              // why it couldn't start
+    string closing = "reason unknown";
+    readonly System.Diagnostics.Stopwatch uptime = System.Diagnostics.Stopwatch.StartNew();
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        try { Start(e); }
+        catch (Exception ex)
+        {
+            // Half started, it would be running with no icon or window, and keep new copies from opening. So close;
+            // OnExit undoes what was already set and tells the user.
+            Log.Write("start failed: " + ex);
+            startError = ex.Message; closing = "it couldn't start";
+            Shutdown(1);
+        }
+    }
+
+    void Start(StartupEventArgs e)
+    {
         // Draw with the CPU: a panel this small doesn't need the graphics card, and its driver costs about 30 MB.
         System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
-        DispatcherUnhandledException += (_, a) => { Log.Write("UI: " + a.Exception); a.Handled = true; };
+        DispatcherUnhandledException += (_, a) => { Log.Error("UI", a.Exception); a.Handled = true; };
+        WF.Application.ThreadException += (_, a) => Log.Error("UI (tray or overlay)", a.Exception);   // otherwise Windows Forms shows its own error window
 
         // --screenshot <png> [seconds]: render the panel off-screen and exit (used for testing).
-        var quit = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Brightness.Quit");
+        var quit = new EventWaitHandle(false, EventResetMode.AutoReset, Instance.Name("Quit"));
         if (e.Args.Contains("--quit")) { quit.Set(); Shutdown(); return; }
         if (e.Args.Length >= 5 && e.Args[0] == "--online-samples") { WallpaperMaker.OnlineSamples(e.Args[1], int.Parse(e.Args[2]), int.Parse(e.Args[3]), int.Parse(e.Args[4])); Shutdown(); return; }
-        if (e.Args.Length >= 5 && e.Args[0] == "--scenes") { WallpaperMaker.Samples(e.Args[1], int.Parse(e.Args[2]), int.Parse(e.Args[3]), e.Args.Skip(4)); Shutdown(); return; }
+        if (e.Args.Length >= 4 && e.Args[0] == "--daily") { { int i = 0; WallpaperMaker.Ensure(DateTime.Parse(e.Args[1]), e.Args[2] == "night", 0, e.Args[3].Split(',').Select(x => x.Split('x')).Select(x => new WallpaperMaker.Mon("test" + i++, i, 0, int.Parse(x[0]), int.Parse(x[1]))).ToList(), e.Args.Contains("online")); if (e.Args.Contains("wait")) Thread.Sleep(20000); } Shutdown(); return; }
+        if (e.Args.Length >= 5 && e.Args[0] == "--pairs") { WallpaperMaker.Pairs(e.Args[1], DateTime.Parse(e.Args[2]), int.Parse(e.Args[3]), int.Parse(e.Args[4])); Shutdown(); return; }
         if (e.Args.Length >= 5 && e.Args[0] == "--samples") { WallpaperMaker.Samples(e.Args[1], int.Parse(e.Args[2]), int.Parse(e.Args[3]), int.Parse(e.Args[4])); Shutdown(); return; }
         string? shot = e.Args.Length >= 2 && e.Args[0] == "--screenshot" ? e.Args[1] : null;
-        var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Brightness.Show");
+        var show = new EventWaitHandle(false, EventResetMode.AutoReset, Instance.Name("Show"));
         if (shot == null)
         {
-            mutex = new Mutex(true, @"Local\Brightness.Instance", out bool first);
-            if (!first) { show.Set(); Shutdown(); return; }   // already running: just open it
+            mutex = new Mutex(true, Instance.Name("Instance"), out bool first);
+            if (!first)   // already running: just open it
+            {
+                AllowSetForegroundWindow(-1);   // Windows gave the click's focus to this copy: let the running one take it
+                show.Set(); Shutdown(); return;
+            }
+            live = true;
+            RunRecord.Begin(e.Args);
+            RunRecord.FakeCrash();
         }
 
         Settings = Settings.Load();
@@ -51,9 +78,9 @@ public partial class App : Application
         if (Settings.Zip == "" && Settings.Latitude is double la && Settings.Longitude is double lo && ZipCodes.Nearest(la, lo) is { Length: > 0 } zip) { Settings.Zip = zip; Settings.Save(); }
         Auto = new AutoBrightness(this);
         Theme = new ThemeSwitch(this);
+        Updater = new Updater(this);
         if (shot == null) Dimmer.RecoverGamma();
-        flyout = new Flyout(this);
-        flyout.IsVisibleChanged += (_, _) => { if (!flyout.IsVisible) flyoutHidden = DateTime.UtcNow; };
+        flyout = new Flyout(this) { InSettings = shot != null && e.Args.Contains("settings") };
         Rescan();
 
         if (shot != null)
@@ -61,16 +88,18 @@ public partial class App : Application
             var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(e.Args.Length > 2 ? int.Parse(e.Args[2]) : 3) };
             t.Tick += (_, _) => { t.Stop(); flyout.SavePng(shot); Shutdown(); };
             t.Start();
+            if (Updater.Testing) _ = Updater.Check(asked: true);
             return;
         }
 
-        new Thread(() => { quit.WaitOne(); Dispatcher.BeginInvoke(() => Shutdown()); }) { IsBackground = true }.Start();
+        new Thread(() => { quit.WaitOne(); Dispatcher.BeginInvoke(() => { closing = "asked to with --quit"; Shutdown(); }); }) { IsBackground = true }.Start();
         new Thread(() => { while (show.WaitOne()) Dispatcher.BeginInvoke(() => flyout.ShowFlyout()); }) { IsBackground = true }.Start();
         SystemEvents.PowerModeChanged += (_, a) => { if (a.Mode == PowerModes.Resume) QueueRescan(); };
         SystemEvents.SessionSwitch += (_, a) => { if (a.Reason == SessionSwitchReason.SessionUnlock) QueueRescan(); };
         MigrateStartup();
         BuildTray();
         Theme.Repair();
+        Updater.Started(e.Args);
         if (!e.Args.Contains("--background")) flyout.ShowFlyout();
     }
 
@@ -89,9 +118,11 @@ public partial class App : Application
     internal void Rescan(bool restore = false)
     {
         var found = Ddc.Enumerate();
+        bool changed = restore;   // a monitor is new, came back or left
         foreach (var f in found)
         {
-            if (Workers.TryGetValue(f.Key, out var w)) { w.Refresh(true, restore); continue; }
+            if (Workers.TryGetValue(f.Key, out var w)) { changed |= w.State == MonState.Missing; w.Refresh(true, restore); continue; }
+            changed = true;
             var nw = new MonitorWorker(f.Key, f.Name, Settings.LastValues.TryGetValue(f.Key, out var last) ? last : MonitorWorker.Unknown,
                 !Settings.NoSave && Settings.ContrastBackup.TryGetValue(f.Key, out var cb) ? cb : null,
                 Settings.LastPicture.TryGetValue(f.Key, out var lp) ? lp.ToDictionary(x => Convert.ToByte(x.Key, 16), x => x.Value) : null,
@@ -108,10 +139,11 @@ public partial class App : Application
             nw.Start();
             nw.ReadPicture();   // needed for saving presets, even with the section closed
         }
-        foreach (var w in Workers.Values) if (found.All(f => f.Key != w.Key)) w.Refresh(false);
+        foreach (var w in Workers.Values) if (found.All(f => f.Key != w.Key)) { changed |= w.State != MonState.Missing; w.Refresh(false); }
         flyout.Rebuild();
-        Dimmer.ReapplyAll();
-        Night.Update(force: true);
+        // Setting colors waits while the monitors are being read, so just opening the panel leaves it to the timers.
+        Dimmer.ReapplyAll(recheck: changed);
+        if (changed) Night.Update(force: true);
         Auto.Update();
     }
 
@@ -142,46 +174,74 @@ public partial class App : Application
         var startup = new WF.ToolStripMenuItem("Start with Windows") { Checked = StartsWithWindows() };
         startup.Click += (_, _) =>
         {
-            if (StartsWithWindows()) File.Delete(StartupLink);
-            else MakeStartupLink();
+            SetStartup(!StartsWithWindows());
         };
         menu.Items.Add(startup);
         var inMenu = new WF.ToolStripMenuItem("Show in Start menu") { Checked = InStartMenu() };
         inMenu.Click += (_, _) =>
         {
-            if (InStartMenu()) File.Delete(MenuLink);
-            else MakeMenuLink();
+            SetInStartMenu(!InStartMenu());
         };
         menu.Items.Add(inMenu);
-        menu.Items.Add("Open log folder", null, (_, _) => System.Diagnostics.Process.Start("explorer.exe", Settings.Dir));
-        if (About.ProjectUrl != "") menu.Items.Add("Website and updates", null, (_, _) => About.Open(About.ProjectUrl));
+        menu.Items.Add("Settings", null, (_, _) => flyout.ShowSettings());
+        menu.Items.Add("Open log folder", null, (_, _) => OpenLogs());
+        var update = new WF.ToolStripMenuItem("Check for updates");
+        update.Click += (_, _) =>
+        {
+            if (Updater.NewVersion == null) _ = Updater.Check(asked: true); else Updater.Offer();
+            flyout.ShowFlyout();
+        };
+        var autoUpdate = new WF.ToolStripMenuItem("Check for updates every day");
+        autoUpdate.Click += (_, _) => { Settings.UpdateCheck = !Settings.UpdateCheck; Settings.Save(); };
+        if (About.ProjectUrl != "")
+        {
+            menu.Items.Add(update);
+            menu.Items.Add(autoUpdate);
+            menu.Items.Add("Website", null, (_, _) => About.Open(About.ProjectUrl));
+        }
         if (About.SupportUrl != "") menu.Items.Add("Support this app", null, (_, _) => About.Open(About.SupportUrl));
         menu.Items.Add(new WF.ToolStripSeparator());
-        menu.Items.Add("Quit", null, (_, _) => { tray!.Visible = false; Shutdown(); });
-        menu.Opening += (_, _) => { startup.Checked = StartsWithWindows(); inMenu.Checked = InStartMenu(); };
+        menu.Items.Add("Quit", null, (_, _) => Quit("Quit in the tray menu"));
+        menu.Opening += (_, _) => { startup.Checked = StartsWithWindows(); inMenu.Checked = InStartMenu(); autoUpdate.Checked = Settings.UpdateCheck; update.Text = Updater.NewVersion is { } v ? $"Update to {v}…" : "Check for updates"; };
 
         tray = new WF.NotifyIcon { Text = About.Name, ContextMenuStrip = menu };
         UpdateTrayIcon();
         tray.Visible = true;
         trayTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-        trayTimer.Tick += (_, _) => UpdateTrayIcon();
-        trayTimer.Start();
-        tray.MouseClick += (_, a) =>
+        trayTimer.Tick += (_, _) =>
         {
-            // Clicking the icon while open first deactivates (hides) the flyout; don't reopen it.
-            if (a.Button == WF.MouseButtons.Left && DateTime.UtcNow - flyoutHidden > TimeSpan.FromMilliseconds(300)) flyout.ShowFlyout();
+            if (uptime.Elapsed >= nextHealth) { nextHealth = uptime.Elapsed + TimeSpan.FromHours(1); RunRecord.Health(uptime.Elapsed); }
+            UpdateTrayIcon();
+            Updater.Tick();
         };
+        trayTimer.Start();
+        // Every press opens or closes the panel, however quickly they follow each other. (MouseClick won't do: it skips
+        // every second one of quick clicks, as part of a double-click.)
+        bool closed = false;
+        tray.MouseDown += (_, a) => { if (a.Button == WF.MouseButtons.Left) closed = flyout.CloseByIcon(); };
+        tray.MouseUp += (_, a) => { if (a.Button == WF.MouseButtons.Left && !closed) flyout.ShowFlyout(); closed = false; };
     }
 
+    internal void Quit(string how) { if (tray != null) tray.Visible = false; closing = how; Shutdown(); }
+    internal static void OpenLogs() => System.Diagnostics.Process.Start("explorer.exe", Settings.Dir);
+
+    internal static void SetStartup(bool on) { if (on) MakeStartupLink(); else File.Delete(StartupLink); }
+    internal static void SetInStartMenu(bool on) { if (on) MakeMenuLink(); else File.Delete(MenuLink); }
+
+    /// <summary>The new version is waiting for this one to close.</summary>
+    internal void CloseForUpdate(string version) { closing = $"updating to {version}"; Shutdown(); }
+
     // Windows never ran the old Run-key entry at login, so startup uses a Startup-folder shortcut.
-    static string StartupLink => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "Brightness.lnk");
+    // A test copy with its own BRIGHTNESS_DIR keeps its shortcuts there too, away from the real ones.
+    static string LinkFolder(Environment.SpecialFolder f) => Environment.GetEnvironmentVariable("BRIGHTNESS_DIR") is { Length: > 0 } ? Settings.Dir : Environment.GetFolderPath(f);
+    static string StartupLink => Path.Combine(LinkFolder(Environment.SpecialFolder.Startup), "Brightness.lnk");
     internal static readonly bool FakeNewPc = Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_NO_LOCATION") == "1";   // for testing
     internal static bool StartsWithWindows() => File.Exists(StartupLink);
 
     internal static void MakeStartupLink() => MakeLink(StartupLink, "--background");
 
     // A single-file app has no installer, so Windows search only finds it once it has a Start menu shortcut.
-    static string MenuLink => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), About.Name + ".lnk");
+    static string MenuLink => Path.Combine(LinkFolder(Environment.SpecialFolder.Programs), About.Name + ".lnk");
     internal static bool InStartMenu() => File.Exists(MenuLink);
     internal static void MakeMenuLink() => MakeLink(MenuLink, "");
 
@@ -197,7 +257,7 @@ public partial class App : Application
             link.Description = About.Name;
             link.Save();
         }
-        catch (Exception ex) { Log.Write("shortcut: " + ex.Message); }
+        catch (Exception ex) { Log.Error("shortcut", ex); }
     }
 
     /// <summary>The app was moved or renamed: point a shortcut at where it is now.</summary>
@@ -210,7 +270,7 @@ public partial class App : Application
             string target = shell.CreateShortcut(path).TargetPath;
             if (!File.Exists(target)) { MakeLink(path, args); Log.Write("shortcut updated: " + Path.GetFileName(path)); }
         }
-        catch (Exception ex) { Log.Write("shortcut: " + ex.Message); }
+        catch (Exception ex) { Log.Error("shortcut", ex); }
     }
 
     /// <summary>Moves an old Run-key entry over to the shortcut.</summary>
@@ -225,6 +285,7 @@ public partial class App : Application
         Log.Write("startup: moved from Run key to Startup folder shortcut");
     }
 
+    TimeSpan nextHealth = TimeSpan.FromMinutes(5);   // then every hour: shows memory growing over days
     bool? trayDay;
     DispatcherTimer? trayTimer;
 
@@ -261,10 +322,12 @@ public partial class App : Application
     }
 
     [System.Runtime.InteropServices.DllImport("user32")] static extern bool DestroyIcon(IntPtr h);
+    [System.Runtime.InteropServices.DllImport("user32")] internal static extern bool AllowSetForegroundWindow(int pid);
 
     protected override void OnExit(ExitEventArgs e)
     {
-        if (tray != null)
+        if (live && Dimmer != null && Night != null)
+        try
         {
             // Worker threads save through the dispatcher, so keep it pumping while contrast goes back.
             var done = new DispatcherFrame();
@@ -272,8 +335,23 @@ public partial class App : Application
             Dimmer.BeginRelease(() => done.Continue = false);
             Dispatcher.PushFrame(done);
             Settings.Save();
-            tray.Dispose();
         }
+        catch (Exception ex) { Log.Error("closing", ex); }
+        tray?.Dispose();
         base.OnExit(e);
+        if (!live) return;
+        RunRecord.End(closing, uptime.Elapsed);
+        mutex?.Dispose();   // so it can be opened again while the message below is up
+        if (startError != null) MessageBox(IntPtr.Zero, $"{About.Name} couldn't start.\n\n{startError}\n\nThe details are in log.txt in this folder:\n{Settings.Dir}", About.Name, 0x10010);   // error icon, comes to the front
     }
+
+    /// <summary>Windows is signing out or shutting down, or an update needs the app closed.</summary>
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        closing = $"Windows asked it to ({e.ReasonSessionEnding})";
+        Log.Write("closing: " + closing);   // now, since Windows may not wait for the rest
+        base.OnSessionEnding(e);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32", CharSet = System.Runtime.InteropServices.CharSet.Unicode, EntryPoint = "MessageBoxW")] static extern int MessageBox(IntPtr owner, string text, string title, uint type);
 }

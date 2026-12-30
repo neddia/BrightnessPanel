@@ -61,6 +61,8 @@ sealed class Settings
     public bool StartAsked { get; set; }
     /// <summary>The "add to the Start menu?" question was answered.</summary>
     public bool MenuAsked { get; set; }
+    /// <summary>Look for a new version when the app starts and once a day.</summary>
+    public bool UpdateCheck { get; set; } = true;
     public bool AutoOn { get; set; }
     public bool AutoOpen { get; set; }
     /// <summary>Old setting (sun height for full Day), no longer used.</summary>
@@ -110,9 +112,10 @@ sealed class Settings
         try { if (File.Exists(FilePath)) s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new(); }
         catch (Exception ex)
         {
-            Log.Write("settings: unreadable, starting over (kept as settings.bad.json): " + ex.Message);
+            Log.Error("settings: unreadable, starting over (kept as settings.bad.json)", ex);
             try { File.Copy(FilePath, Path.Combine(Dir, "settings.bad.json"), true); } catch { }
         }
+        s.FillGaps();
         if (s.NightGpu is { } gpu)
         {
             s.NightMonitor = s.LastValues.Keys.Where(k => !gpu.Contains(k)).ToList();
@@ -121,6 +124,15 @@ sealed class Settings
         }
         if (s.ActivePreset != null && s.Presets.All(p => p.Name != s.ActivePreset)) { s.ActivePreset = null; s.PresetBack = null; }
         return s;
+    }
+
+    /// <summary>A damaged or hand-edited file can have null where a list belongs: those start empty.</summary>
+    void FillGaps()
+    {
+        Presets ??= new(); LastValues ??= new(); ContrastBackup ??= new(); Gamma ??= new(); LastPicture ??= new(); NightMonitor ??= new();
+        Answered ??= new(); AutoLate ??= new(); AutoDay ??= new(); AutoNight ??= new();
+        Presets.RemoveAll(p => p == null);
+        foreach (var p in Presets) { p.Name ??= ""; p.Values ??= new(); p.Picture ??= new(); }
     }
 
     public void Save()
@@ -135,7 +147,7 @@ sealed class Settings
                 File.Move(FilePath + ".tmp", FilePath, true);
             }
         }
-        catch (Exception ex) { Log.Write("settings: " + ex.Message); }
+        catch (Exception ex) { Log.Error("settings", ex); }
     }
 
 }
@@ -157,4 +169,86 @@ static class Log
         }
         catch { /* logging must never break the app */ }
     }
+
+    static readonly Dictionary<string, (DateTime Written, int Skipped)> errors = new();
+
+    /// <summary>An unexpected error, with where it happened. One that keeps coming back is written once an hour with
+    /// a count, so it can't push everything else out of the log.</summary>
+    public static void Error(string what, Exception ex)
+    {
+        var key = $"{what}|{ex.GetType()}|{ex.StackTrace?.Split('\n')[0]}";
+        int skipped;
+        lock (errors)
+        {
+            if (errors.TryGetValue(key, out var e) && DateTime.UtcNow - e.Written < TimeSpan.FromHours(1)) { errors[key] = (e.Written, e.Skipped + 1); return; }
+            skipped = e.Skipped;
+            if (errors.Count >= 200) errors.Clear();
+            errors[key] = (DateTime.UtcNow, 0);
+        }
+        Write($"{what}: {(skipped > 0 ? $"({skipped} more like this since last written) " : "")}{ex}");
+    }
+}
+
+/// <summary>Names that copies of the app find each other by. A test copy with its own BRIGHTNESS_DIR gets its own.</summary>
+static class Instance
+{
+    static readonly string tag = Environment.GetEnvironmentVariable("BRIGHTNESS_DIR") is { Length: > 0 } d
+        ? "." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(d.ToLowerInvariant())))[..8] : "";
+    public static string Name(string what) => $@"Local\Brightness.{what}{tag}";
+}
+
+/// <summary>Writes down when the app starts and closes and why, and how much memory it uses, so the log can tell a
+/// crash from a normal exit.</summary>
+static class RunRecord
+{
+    // There while the app runs. Still there at the next start = it crashed, was ended by force, or the power went.
+    static string Marker => Path.Combine(Settings.Dir, "running.txt");
+
+    public static void WatchForCrashes()
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, a) => Log.Write("crash: " + a.ExceptionObject);
+        TaskScheduler.UnobservedTaskException += (_, a) => { Log.Error("background task", a.Exception); a.SetObserved(); };
+    }
+
+    public static void Begin(string[] args)
+    {
+        try
+        {
+            Directory.CreateDirectory(Settings.Dir);
+            if (File.Exists(Marker)) Log.Write($"the last run didn't close normally (crashed, ended by force or power lost); it was {File.ReadAllText(Marker).Trim()}");
+            File.WriteAllText(Marker, $"process {Environment.ProcessId}, started {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        }
+        catch (Exception ex) { Log.Error("run record", ex); }
+        string built = "";
+        try { if (Environment.ProcessPath is { } exe) built = $", file from {File.GetLastWriteTime(exe):yyyy-MM-dd HH:mm}"; } catch { }
+        Log.Write($"started: version {About.Version}{built}, process {Environment.ProcessId}, options [{string.Join(" ", args)}], {Environment.OSVersion.VersionString}, .NET {Environment.Version}");
+    }
+
+    public static void End(string why, TimeSpan up)
+    {
+        Log.Write($"closed: {why}, after {Span(up)}");
+        try { File.Delete(Marker); } catch (Exception ex) { Log.Error("run record", ex); }
+    }
+
+    public static void Health(TimeSpan up)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.GetCurrentProcess();
+            Log.Write($"health: up {Span(up)}, memory {p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} MB of it .NET objects), {p.HandleCount} handles, {GetGuiResources(p.Handle, 0)} GDI, {GetGuiResources(p.Handle, 1)} USER, {p.Threads.Count} threads");
+        }
+        catch (Exception ex) { Log.Error("health", ex); }
+    }
+
+    static string Span(TimeSpan t) => t.TotalHours >= 1 ? $"{(int)t.TotalHours} h {t.Minutes} min" : $"{t.Minutes} min {t.Seconds} s";
+
+    /// <summary>For testing: BRIGHTNESS_FAKE_CRASH=start fails while starting, =thread crashes on a background thread.</summary>
+    public static void FakeCrash()
+    {
+        var how = Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_CRASH");
+        if (how == "start") throw new InvalidOperationException("test: failing while starting");
+        if (how == "thread") { var t = new Thread(() => throw new InvalidOperationException("test: crash on a background thread")); t.Start(); t.Join(); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32")] static extern uint GetGuiResources(IntPtr process, uint kind);
 }

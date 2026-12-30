@@ -43,7 +43,9 @@ sealed class Dimmer
     DimMethod Method => app.Settings.Method;
 
     /// <summary>Brings the screen in line with the worker's value; below 0 means extra dimming.</summary>
-    public void Apply(MonitorWorker w)
+    /// <param name="recheck">Also check the graphics card's table right now. That waits while a monitor is being
+    /// talked to (about 0.1 s), so sliders and opening the panel leave it to the timer.</param>
+    public void Apply(MonitorWorker w, bool recheck = false)
     {
         if (!screens.TryGetValue(w.Key, out var s)) screens[w.Key] = s = new Screen { Worker = w };
         double d = w.State == MonState.Missing ? 0 : Math.Clamp(-w.Value, 0, 100) / 100.0;
@@ -70,7 +72,7 @@ sealed class Dimmer
         }
         w.SetContrast(contrast);
         SetOverlay(s, alpha);
-        SetGamma(s, gamma);
+        if (recheck || gamma != s.GammaFactor || s.Active != (s.GammaWritten != null)) SetGamma(s, gamma);
         timer.IsEnabled = screens.Values.Any(x => x.Overlay != null || x.GammaBase != null);
     }
 
@@ -171,14 +173,37 @@ sealed class Dimmer
     void Tick()
     {
         foreach (var s in screens.Values)
-        {
-            if (s.GammaBase != null && s.Active) SetGamma(s, s.GammaFactor);   // follow f.lux, or put back what Windows reset
             s.Overlay?.StayOnTop();
-        }
+        CheckGamma();
+    }
+
+    bool checking;
+    /// <summary>Follows f.lux, or puts back what Windows reset. The reading is done on another thread, since it waits
+    /// while a monitor is being talked to and would make the panel stutter.</summary>
+    void CheckGamma()
+    {
+        var active = screens.Values.Where(s => s.GammaBase != null && s.Active).ToList();
+        if (checking || active.Count == 0) return;
+        checking = true;
+        var keys = active.Select(s => s.Worker.Key).ToList();
+        Task.Run(() =>
+        {
+            var tables = new Dictionary<string, ushort[]>();
+            try { foreach (var f in Ddc.Enumerate()) if (keys.Contains(f.Key) && Gamma.Get(f.Device) is { } t) tables[f.Key] = t; }
+            catch (Exception ex) { Log.Error("gamma check", ex); }
+            app.Dispatcher.BeginInvoke(() =>
+            {
+                checking = false;
+                if (!timer.IsEnabled) return;   // quitting: the colors are being put back
+                foreach (var s in active)
+                    if (s.GammaBase != null && s.Active && tables.TryGetValue(s.Worker.Key, out var now) && (s.GammaWritten == null || !now.SequenceEqual(s.GammaWritten)))
+                        SetGamma(s, s.GammaFactor);
+            });
+        });
     }
 
     /// <summary>Displays changed: re-place overlays and re-apply everything that is dimmed.</summary>
-    public void ReapplyAll() { foreach (var w in app.Workers.Values) Apply(w); }
+    public void ReapplyAll(bool recheck = false) { foreach (var w in app.Workers.Values) Apply(w, recheck); }
 
     /// <summary>Undoes all extra dimming, then calls back (within about 4 s even if a monitor is silent).</summary>
     public void BeginRelease(Action done)

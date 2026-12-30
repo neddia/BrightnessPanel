@@ -7,7 +7,8 @@ namespace Brightness;
 /// <summary>Paints one generated wallpaper. Most scenes are real 3D ground: a height map seen in perspective with sunlight,
 /// shadows, haze, forests and true reflections. The rest (ridges, clouds, city, silk, paper) are layered.
 /// The place (shape of the land, where things are) comes from the recipe's place seed and is the same day and night;
-/// the light and weather come from its mood seed. Each monitor looks at another stretch of the same place.</summary>
+/// the light and weather come from its mood seed. Each monitor looks at another stretch of the same place:
+/// the sun or moon is over one of them, and one-off sights (the ringed planet, the Milky Way, a bridge) over one too.</summary>
 sealed partial class Painter
 {
     internal struct C
@@ -26,9 +27,9 @@ sealed partial class Painter
         return i switch { 0 => new(v, t, p), 1 => new(q, v, p), 2 => new(p, v, t), 3 => new(p, q, v), 4 => new(t, p, v), _ => new(v, p, q) };
     }
 
-    readonly int W, H, ns, monitor;
-    readonly bool dark, portrait, ground;
-    readonly string style, find;
+    readonly int W, H, ns, monitor, sunSide;   // sunSide: which way the sun is when another monitor has it
+    bool dark, portrait, ground, sunHere, wonderHere, fullMoon;
+    readonly string style, find, tale, thing, stage;   // tale: an event that is the whole picture; or a strange thing, and how it is staged
     readonly DateTime date;
     readonly Random place, mood, loc;   // loc: where things are on this monitor
     readonly byte[] px;
@@ -36,6 +37,8 @@ sealed partial class Painter
     readonly double winter;             // 0 midsummer .. 1 midwinter
     readonly float[] z1, z2, cov, refl; // nearest ground, ground behind its edge, how much of the pixel the nearest covers, reflected ground
     readonly bool[] sky, wet;           // open sky; water still to be painted
+    float[]? front;                     // how near the tree covering a pixel is
+    (double X, double Y, double Z)? spot; // where the cabin or campfire goes: nothing grows in front of it
     byte[]? bare;                       // the ground before anything was put on it
 
     // palette
@@ -45,7 +48,7 @@ sealed partial class Painter
     // light
     double sunX, sunY, sunR, lx, ly, lz, moonPhase, moonLit; bool showSun;
     // weather
-    int clouds; double cover, cloudScale, fogDist, lowMist, snowfall; bool band; double bandX, bandY, bandCos, bandSin, bandW;
+    int clouds; double cover, cloudScale, fogDist, lowMist, snowfall; bool band, heaps; double bandX, bandY, bandCos, bandSin, bandW;
     // land
     double amp, freq, camH, waterLevel = double.NegativeInfinity, snowLine, treeLine, envStart, rough, variant; int treeKind; double treeAmount;
 
@@ -60,7 +63,8 @@ sealed partial class Painter
 
     Painter(Recipe r, DateTime date, bool dark, int monitor, int w, int h, bool south)
     {
-        W = w; H = h; this.dark = dark; this.monitor = monitor; this.date = date; style = r.Style; find = r.Spot?.Id ?? "";
+        W = w; H = h; this.dark = dark; this.monitor = monitor; this.date = date; style = r.Style; find = r.Spot?.Id ?? ""; tale = r.Tale; thing = r.Thing; stage = r.Stage; plot = r.Plot;
+        sunHere = r.SunSide == 0; sunSide = r.SunSide; wonderHere = r.Wonder; fullMoon = r.FullMoon;
         portrait = H > W; ns = r.PlaceSeed % 1000003;
         place = new(r.PlaceSeed); mood = new(r.MoodSeed); loc = new(r.MoodSeed ^ (monitor + 1) * 7919);
         px = new byte[W * H * 4]; sky = new bool[W * H];
@@ -74,7 +78,7 @@ sealed partial class Painter
         double hz = style switch { "Clouds" => .93, "City" => .74, "Sea of clouds" => R(place, .44, .56), "Dunes" => R(place, .40, .50), "Far world" => R(place, .55, .66), "Islands" => R(place, .48, .60), _ => R(place, .48, .58) };
         Yh = Math.Round(H * (portrait && style is not ("Clouds" or "City") ? hz + .06 : hz));
         xOff = monitor * 9.3 + R(place, 0, 400);
-        Colors(); Light(south); Weather(); Land();
+        if (tale == "moon") Yh = Math.Round(H * .62); Colors(); Light(south); Weather(); Stage(); Land();
     }
 
     void Colors()
@@ -117,13 +121,14 @@ sealed partial class Painter
 
     void Light(bool south)
     {
-        double a = R(loc, .12, .88);
+        double a = R(loc, .12, .88); if (!sunHere) a = sunSide > 0 ? 1.4 : -.4;   // the light still comes from there
         sunX = a * W; sunY = Yh * (portrait ? R(mood, .30, .58) : R(mood, .22, .55));
         moonPhase = ((date.Date.AddHours(22).ToUniversalTime() - new DateTime(2000, 1, 6, 18, 14, 0, DateTimeKind.Utc)).TotalDays / 29.530588853) % 1;   // the real one
         if (south) moonPhase = 1 - moonPhase;
         moonLit = .5 - .5 * Math.Cos(2 * Math.PI * moonPhase);
-        if (find == "bloodmoon" || find is "sleigh" or "witch" && moonLit < .7) { moonPhase = .5; moonLit = 1; }
+        if (fullMoon) { moonPhase = .5; moonLit = 1; }
         showSun = dark ? moonLit > .03 && mood.NextDouble() < .85 || find is "bloodmoon" or "sleigh" or "witch" : mood.NextDouble() < .7;
+        showSun &= sunHere;
         sunR = H * (portrait ? .75 : 1) * (dark ? R(mood, .022, .036) : R(mood, .014, .022));
         if (find is "bloodmoon" or "sleigh" or "witch") { sunR *= 2; if (style == "Clouds") sunY = Yh * .13; }   // clear of the cloud banks
         // light from the side the sun is on; not from straight behind the hills, which would leave all of them in shade
@@ -138,9 +143,11 @@ sealed partial class Painter
         if (clouds == 0 && !dark) clouds = 1 + mood.Next(4);
         if (style == "Far world") clouds = Math.Min(clouds, 1);
         if (find is "constellation" or "meteors" or "comet" or "aurora") clouds = 0;
+        if (find is "sleigh" or "witch") clouds = Math.Min(clouds, 1);   // the moon has to be seen
         cover = R(mood, .46, .60); cloudScale = R(mood, .7, 1.3);
         fogDist = R(mood, 16, 40); lowMist = mood.NextDouble() < .5 ? R(mood, .3, .9) : 0;
-        band = dark && find != "aurora" && mood.NextDouble() < (moonLit < .4 ? .9 : .4);
+        band = dark && mood.NextDouble() < (moonLit < .4 || !sunHere ? .9 : .4) && find != "aurora" && wonderHere;
+        heaps = mood.NextDouble() < (dark ? .35 : .55) && ground && style is not ("Far world" or "Sea of clouds") && find is not ("sleigh" or "witch" or "bloodmoon" or "constellation" or "meteors" or "comet" or "aurora"); if (heaps && clouds == 4) clouds = 2;
         double ang = R(mood, .35, 1.2) * (mood.Next(2) * 2 - 1); bandCos = Math.Cos(ang); bandSin = Math.Sin(ang);
         bandX = R(loc, .25, .75) * W; bandY = Yh * .45; bandW = H * R(mood, .08, .13);
         snowfall = mood.NextDouble() < Math.Max(0, winter - .55) * .9 && style is "Mountains" or "Lake" or "Misty ridges" or "City" && mood.NextDouble() < Math.Max(0, winter - .55) * .9 ? R(mood, .4, 1) : 0;
@@ -150,23 +157,29 @@ sealed partial class Painter
 
     void Run()
     {
+        if (tale == "top") { TopDown(); Finish(); return; }
         if (ground)
         {
             March();
+            if (find is "sleigh" or "witch" or "bloodmoon") Clear();
             Parallel.For(0, H, y => ShadeRow(y));
             Stars();
             BehindGround();
+            Colossus();
+            if (tale == "lanterns") Lanterns(Unit);
             if (refl.Length > 0) bare = (byte[])px.Clone();
+            if (find == "cabin") spot = Spot(2.2, 5); else if (find == "campfire") spot = Spot(1.6, 4); else if (plot != null) PlotSite(); else if (thing != "") Clearing();
             Trees();
             if (refl.Length > 0) Water();
-            Marks(true);
+            Props(); Marks(true);
         }
         else if (style == "Silk") Parallel.For(0, H, SilkRow);
         else if (style == "Paper cut") PaperCut();
         else if (style == "Misty ridges") MistyRidges();
         else if (style == "Clouds") CloudBanks();
         else if (style == "City") City();
-        Marks(false);
+        if (tale == "storm") StormLight();
+        Marks(false); Tell();
         if (snowfall > 0) Snow();
         Finish();
     }
@@ -178,20 +191,6 @@ sealed partial class Painter
         px[i] = To8(c.B + g); px[i + 1] = To8(c.G + g); px[i + 2] = To8(c.R + g); px[i + 3] = 255;
     }
     C At(int x, int y) { int i = (Math.Clamp(y, 0, H - 1) * W + Math.Clamp(x, 0, W - 1)) * 4; return new(px[i + 2] / 255.0, px[i + 1] / 255.0, px[i] / 255.0); }
-
-    /// <summary>Vignette, and a last guarantee that night pictures hold no blue.</summary>
-    void Finish() => Parallel.For(0, H, y =>
-    {
-        var r = new Random(ns ^ y * 7919);
-        double vy = (y / (double)H - .5) * 2;
-        for (int x = 0; x < W; x++)
-        {
-            double vx = (x / (double)W - .5) * 2, k = 1 - (dark ? .30 : .07) * Smooth(.35, 1.7, vx * vx * .8 + vy * vy * .8);
-            var c = At(x, y) * k;
-            if (dark) c.B = Math.Min(c.B, Math.Min(c.R, c.G) * .86);
-            Put(x, y, c, r);
-        }
-    });
 
     // ---------------- sky ----------------
 
@@ -210,15 +209,15 @@ sealed partial class Painter
             }
         }
         if (find == "aurora") c = c + Aurora(x, y);
-        double dens = 0; C cc = default;
+        double dens = 0; C cc;
         if (showSun)
         {
             double dx = x - sunX, dy = y - sunY, d2 = dx * dx + dy * dy, d = Math.Sqrt(d2), h2 = (double)H * H;
             if (!dark)
             {
-                double g = Math.Exp(-d / (H * .16)) * .34 + Math.Exp(-d2 / (h2 * .0012)) * .35;
+                double g = Math.Exp(-d / (H * .16)) * .34 + Math.Exp(-d2 / (h2 * .0012)) * .35 + Math.Exp(-d / (H * .42)) * .14;
                 c = C.Lerp(c, glow, Math.Min(1, g));
-                c = C.Lerp(c, new(1, 1, 1), Math.Clamp(sunR - d + .5, 0, 1));
+                c = C.Lerp(c, new(1, 1, 1), Smooth(sunR * 1.12, sunR * .86, d));
             }
             else
             {
@@ -232,6 +231,7 @@ sealed partial class Painter
             dens = Clouds(x, y, out cc);
             c = C.Lerp(c, cc, dens);
         }
+        if (heaps && withClouds && y < Yh) c = Heaps(x, y, c);
         return find == "rainbow" ? Rainbow(x, y, c) : c;
     }
 
@@ -332,7 +332,7 @@ sealed partial class Painter
             if (keep > .30 + .7 * inBand || !sky[(int)y * W + (int)x]) continue;
             if (showSun && (x - sunX) * (x - sunX) + (y - sunY) * (y - sunY) < sunR * sunR * 5) continue;
             if (style == "Far world" && OnPlanet(x, y)) continue;
-            double veil = clouds > 0 && style != "Clouds" ? 1 - Clouds(x, y, out _) : 1; if (veil < .25) continue;
+            double veil = clouds > 0 && style != "Clouds" ? 1 - Clouds(x, y, out _) : 1; if (heaps) { Heaps(x, y, default, out var hid); veil *= 1 - hid; } if (veil < .25) continue;
             double mag = Math.Pow(m0, 6), u = H / 1440.0;
             var col = C.Lerp(star, tint < .3 ? new C(1, .62, .36) : glow, tint) * (veil * Smooth(1, .75, y / Yh));
             Splat(x, y, (.55 + .85 * mag) * Math.Max(.8, u), col, .25 + 1.3 * mag);
@@ -363,6 +363,12 @@ sealed partial class Painter
     (double X, double Y, double R, double Tilt, bool Ring, double Hue, double Band)[]? planets;
     void MakePlanets()
     {
+        if (!wonderHere)
+        {   // the big one hangs over another monitor: a few small, far ones here, each its own
+            var o = new Random(ns + 700 + monitor * 37); var few = new List<(double, double, double, double, bool, double, double)>(); int m = 1 + o.Next(3);
+            for (int i = 0; i < m; i++) few.Add((R(o, .10, .90) * W, Yh * R(o, .12, .55), (i == 0 ? R(o, .055, .095) : R(o, .014, .035)) * Math.Min(H, W * 1.2), R(o, -.9, .9), false, R(o, -40, 60), R(o, 1, 6)));
+            planets = few.ToArray(); return;
+        }
         int n = 1 + place.Next(3); var l = new List<(double, double, double, double, bool, double, double)>();
         double big = R(place, .13, .27) * Math.Min(H, W * 1.2);
         double bx = R(loc, .2, .8) * W; if (showSun && Math.Abs(bx - sunX) < big * 1.6) bx = sunX < W / 2.0 ? Math.Max(bx, W * .7) : Math.Min(bx, W * .3);
@@ -393,8 +399,8 @@ sealed partial class Painter
             if (aa > 0)
             {
                 double nz = Math.Sqrt(Math.Max(0, 1 - d2)), lat = qy, lon = qx / (nz + .4);
-                double turb = Fbm(lon * 1.5 + 5, lat * 5, ns + 30 + k, 5);
-                double bands = Fbm(lat * p.Band + turb * .9, 2, ns + 35 + k, 3);
+                double turb = Fbm(lon * 1.5 + 5, lat * 5, ns + 30 + k + (wonderHere ? 0 : 60 + monitor * 5), 5);
+                double bands = Fbm(lat * p.Band + turb * .9, 2, ns + 35 + k + (wonderHere ? 0 : 60 + monitor * 5), 3);
                 double lit = Smooth(-.12, .9, dx * lx * .9 - dy * .35 + nz * .28);
                 C a = dark ? Hsv(18 + p.Hue * .5, .62, .75) : C.Lerp(top, rockShade, .55), b = dark ? Hsv(36 + p.Hue * .4, .42, .95) : new(1, 1, 1);
                 var body = C.Lerp(a, b, Smooth(.3, .7, bands)) * (.9 + .2 * turb);

@@ -302,7 +302,7 @@ sealed class MonitorWorker
         {
             int wait;
             try { wait = Step(); }
-            catch (Exception ex) { Log.Write($"{Key}: {ex}"); wait = 5000; }
+            catch (Exception ex) { Log.Error(Key, ex); wait = 5000; }
             wake.WaitOne(wait);
         }
     }
