@@ -19,10 +19,12 @@ sealed class ThemeSwitch
     DateTime holdUntil;
     readonly Dictionary<DateTime, (DateTime Light, DateTime Dark)?> times = new();
 
-    /// <summary>Set by "Light now"/"Dark now": true = dark. Lasts until the next scheduled switch.</summary>
+    /// <summary>Set by the "Light" and "Dark" buttons: true = dark. Lasts until the next scheduled switch.</summary>
     public bool? Hold { get; private set; }
     public DateTime HoldUntil => holdUntil;
     public string Result { get; private set; } = "";
+    /// <summary>The last switch left something undone, so Result is worth showing.</summary>
+    public bool Failed { get; private set; }
     public event Action? Changed;
 
     const string PersonalizeKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -87,7 +89,7 @@ sealed class ThemeSwitch
 
     /// <summary>The preset that's on, if it sets the theme. It works with the day/night theme off too.</summary>
     Preset? ActivePreset => S.ActivePreset == null ? null : S.Presets.FirstOrDefault(p => p.Name == S.ActivePreset && p.Dark != null);
-    string? backAccent; bool? backTaskbar;   // to put back once, when a preset is switched off
+    string? backAccent; bool? backTaskbar, backDark;   // to put back once, when a preset is switched off
 
     /// <summary>Notes the current mode and accent color, to put back later.</summary>
     public static void Remember(Preset back)
@@ -99,14 +101,18 @@ sealed class ThemeSwitch
         back.Accent = a?.GetValue("AccentColorMenu") is int m ? $"#{Abgr((uint)m) & 0xFFFFFF:X6}" : null;
     }
 
-    public void StartPreset() { Hold = null; backAccent = null; backTaskbar = null; Repair(); Changed?.Invoke(); }
+    public void StartPreset() { Hold = null; backAccent = null; backTaskbar = null; backDark = null; Repair(); Changed?.Invoke(); }
 
     /// <summary>Back to the schedule, or to how Windows looked before if there isn't one.</summary>
     public void EndPreset(Preset back)
     {
         Hold = null;
         backAccent = S.ThemeOn && S.ThemeAccent ? null : back.Accent;
-        if (S.ThemeOn && WantDark is bool d) Run(d, false);
+        if (S.ThemeOn && WantDark is bool d)
+        {
+            if (!S.ThemeMode && back.Dark is bool mode) { backDark = mode; backTaskbar = back.DarkTaskbar; }   // the schedule leaves the mode alone, so the preset's has to be undone here
+            Run(d, false);
+        }
         else if (back.Dark is bool was) { backTaskbar = back.DarkTaskbar; Run(was, false); applied = null; }
         Changed?.Invoke();
     }
@@ -121,7 +127,7 @@ sealed class ThemeSwitch
     /// <summary>After wake, unlock or start: fix whatever isn't right.</summary>
     public void Repair() { if ((S.ThemeOn || ActivePreset != null) && WantDark is bool d) Run(d, false); }
 
-    /// <summary>Sets every piece again, even ones that read back as right ("Fix now").</summary>
+    /// <summary>Sets every piece again, even ones that read back as right ("Reapply").</summary>
     public void Force() { if (WantDark is bool d) Run(d, true); }
 
     /// <summary>null = back to the schedule.</summary>
@@ -167,8 +173,12 @@ sealed class ThemeSwitch
             if (S.ThemeWallpaper && !string.IsNullOrWhiteSpace(wall) && File.Exists(wall))
                 parts.Add(new("wallpaper", () => IsWallpaper(wall), () => SetWallpaper(wall)));
         }
-        bool taskbar = backTaskbar ?? dark;
-        parts.Add(new("light/dark mode", () => IsMode(dark, taskbar), () => SetMode(dark, taskbar)));
+        bool? mode = ActivePreset != null ? dark : backDark ?? (!S.ThemeOn || S.ThemeMode ? dark : null);
+        if (mode is bool m)
+        {
+            bool taskbar = backTaskbar ?? m;
+            parts.Add(new("light/dark mode", () => IsMode(m, taskbar), () => SetMode(m, taskbar)));
+        }
         var accent = ActivePreset?.Accent ?? backAccent ?? (S.ThemeOn && S.ThemeAccent ? dark ? S.AccentNight : S.AccentDay : null);
         if (ParseHex(accent) is uint rgb)
             parts.Add(new("accent color", () => IsAccent(rgb), () => SetAccent(rgb)));
@@ -213,7 +223,7 @@ sealed class ThemeSwitch
             {
                 more = pending != null;
                 if (pending is var (d, f)) { dark = d; force = f; pending = null; }
-                else { busy = false; backAccent = null; backTaskbar = null; }
+                else { busy = false; backAccent = null; backTaskbar = null; backDark = null; }
             }
             app.Dispatcher.BeginInvoke(() => Changed?.Invoke());
             if (!more) return;
@@ -245,7 +255,7 @@ sealed class ThemeSwitch
                 if (attempt == 5) { failed = wrong.Select(p => p.Name).ToList(); break; }
                 foreach (var p in wrong)
                 {
-                    if ((!force || attempt > 0) && Superseded()) return;   // "Fix now" gets its full first pass
+                    if ((!force || attempt > 0) && Superseded()) return;   // "Reapply" gets its full first pass
                     try { p.Set(); } catch (Exception ex) { Log.Error($"theme: {p.Name}", ex); }
                     if (attempt == 0) set.Add(p.Name);
                     else Log.Write($"theme: {p.Name} didn't stick, setting it again");
@@ -256,11 +266,12 @@ sealed class ThemeSwitch
             string mode = dark ? "Dark" : "Light";
             if (failed.Count > 0) Log.Write($"theme: {mode}: couldn't set {string.Join(", ", failed)}");
             else if (set.Count > 0) Log.Write($"theme: {mode}: set {string.Join(", ", set)}");
-            Result = failed.Count > 0 ? $"Couldn't set {string.Join(", ", failed)}. Try Fix now."
+            Failed = failed.Count > 0;
+            Result = failed.Count > 0 ? $"Couldn't set {string.Join(", ", failed)}. Try Reapply below."
                    : set.Count > 0 ? $"{mode} at {DateTime.Now:t}: set {string.Join(", ", set)}."
                    : $"{mode}: everything already matches.";
         }
-        catch (Exception ex) { Log.Error("theme", ex); Result = "Error: " + ex.Message; }
+        catch (Exception ex) { Log.Error("theme", ex); Failed = true; Result = "Error: " + ex.Message; }
     }
 
     static bool Safe(Func<bool> f) { try { return f(); } catch { return false; } }

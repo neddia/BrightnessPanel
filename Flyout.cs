@@ -21,9 +21,11 @@ sealed class Flyout : Window
     /// <summary>Says which preset is on. Above the scroller, so it's in view wherever the panel is scrolled to.</summary>
     readonly Border pin = new() { Margin = new Thickness(12, 12, 12, 8), CornerRadius = new CornerRadius(8), ClipToBounds = true, Visibility = Visibility.Collapsed };
     bool? lightTheme;
+    /// <summary>Windows 11 rounds the window's corners when asked. Before that the panel draws its own.</summary>
+    readonly bool ownCorners = !App.Windows11;
     readonly Dictionary<string, Row> rows = new();
     readonly Dictionary<(string, byte), (Slider Slider, TextBlock Value)> pics = new();
-    readonly Dictionary<string, Button> reverts = new();
+    readonly Dictionary<string, (Button Button, TextBlock About, TextBlock Locked)> reverts = new();
     readonly Dictionary<string, List<(Button Chip, int Read)>> presetChips = new();
     Row? all;
     bool syncing, naming, settingAll;
@@ -45,7 +47,16 @@ sealed class Flyout : Window
         scroll.Content = body;
         DockPanel.SetDock(pin, Dock.Top);
         DockPanel.SetDock(foot, Dock.Bottom);
-        Content = new DockPanel { Children = { pin, foot, scroll } };
+        var inside = new DockPanel { Children = { pin, foot, scroll } };
+        if (!ownCorners) Content = inside;
+        else
+        {
+            // Windows 10 has no rounded windows: the window itself is see-through, and this is the panel you see.
+            AllowsTransparency = true; Background = Brushes.Transparent;
+            var shell = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Child = inside };
+            shell.SetResourceReference(Border.BackgroundProperty, "Bg"); shell.SetResourceReference(Border.BorderBrushProperty, "TrackBg");
+            Content = shell;
+        }
         // As wide as the cards, which make room for the scroll bar.
         scroll.ScrollChanged += (_, _) => pin.Margin = new Thickness(12, 12, 12 + scroll.ActualWidth - scroll.ViewportWidth, 8);
         Deactivated += (_, _) => { if (naming) return; if (IsVisible && OverTaskbar()) taskbarHide = Environment.TickCount64; Hide(); };
@@ -65,7 +76,7 @@ sealed class Flyout : Window
         app.Night.Changed += UpdateNight;
         app.Auto.Changed += UpdateAuto;
         app.Theme.Changed += UpdateTheme;
-        app.Updater.Changed += onlyPercent => { if (!onlyPercent) Rebuild(); else if (updateText != null) updateText.Text = UpdateTitle(); };
+        app.Updater.Changed += onlyPercent => { if (!onlyPercent) Refresh(); else if (updateText != null) updateText.Text = UpdateTitle(); };
         IsVisibleChanged += (_, _) => { if (!IsVisible) { app.Updater.Seen(); InSettings = false; } };   // opens on the sliders next time
         WallpaperMaker.Progressed += finished =>
         {
@@ -78,7 +89,7 @@ sealed class Flyout : Window
                 else foreach (var a in wallLive) a();
             });
         };
-        app.Dimmer.GammaRefusedChanged += () => Dispatcher.BeginInvoke(Rebuild);
+        app.Dimmer.GammaRefusedChanged += () => Dispatcher.BeginInvoke(Refresh);
         new WindowInteropHelper(this).EnsureHandle();   // receive display/power messages while hidden
     }
 
@@ -92,7 +103,7 @@ sealed class Flyout : Window
             case 0x218 when w == 0x8013 && Marshal.ReadInt32(l, 20) != 0: // display turned on or dimmed (not off)
                 app.QueueRescan(); break;
             case 0x312: DimOff(); break;                                // WM_HOTKEY
-            case 0x1A: if (ApplyTheme()) { Rebuild(); app.UpdateTrayIcon(); } break;   // WM_SETTINGCHANGE: light/dark switched
+            case 0x1A: if (ApplyTheme()) { Refresh(); app.UpdateTrayIcon(); } break;   // WM_SETTINGCHANGE: light/dark switched
         }
         return IntPtr.Zero;
     }
@@ -150,8 +161,25 @@ sealed class Flyout : Window
         pin.Measure(new Size(Width, double.PositiveInfinity));
         foot.Measure(new Size(Width, double.PositiveInfinity));
         scroll.MaxHeight = wa.Height - 24 - pin.DesiredSize.Height - foot.DesiredSize.Height;
-        Left = wa.Right - ActualWidth - 12; Top = wa.Bottom - ActualHeight - 12;
+        var at = Corner(TaskbarEdge(), wa, ActualWidth, ActualHeight);
+        Left = at.X; Top = at.Y;
     }
+
+    /// <summary>The corner of the screen where the taskbar has its clock: that's the bottom of one on the left or right.</summary>
+    static Point Corner(int edge, Rect wa, double w, double h) =>
+        new(edge == 0 ? wa.Left + 12 : wa.Right - w - 12, edge == 1 ? wa.Top + 12 : wa.Bottom - h - 12);
+
+    static readonly int? fakeEdge = int.TryParse(Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_TASKBAR"), out var fe) ? fe : null;   // for testing
+
+    /// <summary>Where the main taskbar is: 0 left, 1 top, 2 right, 3 bottom.</summary>
+    static int TaskbarEdge()
+    {
+        if (fakeEdge is int f) return f;
+        var d = new APPBARDATA { Size = Marshal.SizeOf<APPBARDATA>() };
+        return SHAppBarMessage(5, ref d) != IntPtr.Zero ? (int)d.Edge : 3;   // ABM_GETTASKBARPOS
+    }
+    [StructLayout(LayoutKind.Sequential)] struct APPBARDATA { public int Size; public IntPtr Window; public uint Callback, Edge; public int L, T, R, B; public IntPtr Param; }
+    [DllImport("shell32")] static extern IntPtr SHAppBarMessage(uint msg, ref APPBARDATA d);
 
     void UpdatePin()
     {
@@ -171,6 +199,40 @@ sealed class Flyout : Window
         var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { title } };
         if (s.AutoOn && s.Latitude != null) words.Children.Add(Text("Auto brightness is paused", 11, "Fg"));
         pin.Child = new Grid { Children = { tint, new DockPanel { Margin = new Thickness(14, 7, 8, 7), Children = { star, off, words } } } };
+    }
+
+    bool refreshWaiting;
+
+    /// <summary>Redraws because something changed by itself (a monitor answered, a theme switch), so it mustn't disturb
+    /// what the user is doing: a button being pressed gets its click first, and text being typed stays.</summary>
+    public void Refresh()
+    {
+        if (IsVisible && Mouse.LeftButton == MouseButtonState.Pressed)
+        {
+            if (refreshWaiting) return;
+            refreshWaiting = true;
+            var wait = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            wait.Tick += (_, _) => { wait.Stop(); refreshWaiting = false; Refresh(); };
+            wait.Start();
+            return;
+        }
+        if (FocusManager.GetFocusedElement(this) is not TextBox old) { Rebuild(); return; }
+        string name = System.Windows.Automation.AutomationProperties.GetName(old), text = old.Text;
+        int start = old.SelectionStart, length = old.SelectionLength;
+        bool typing = old.IsKeyboardFocused;
+        Rebuild();
+        if (name == "" || Inside<TextBox>(body).FirstOrDefault(b => System.Windows.Automation.AutomationProperties.GetName(b) == name) is not { } box || box == old) return;
+        box.Text = text; box.Select(start, length);
+        if (typing && !box.Focus()) Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () => box.Focus());
+    }
+
+    static IEnumerable<T> Inside<T>(DependencyObject o) where T : DependencyObject
+    {
+        foreach (var c in LogicalTreeHelper.GetChildren(o).OfType<DependencyObject>())
+        {
+            if (c is T t) yield return t;
+            foreach (var x in Inside<T>(c)) yield return x;
+        }
     }
 
     public void Rebuild()
@@ -245,11 +307,11 @@ sealed class Flyout : Window
                 if (s.PictureOpen) foreach (var w in ws) w.ReadPicture();
             }, () => PictureSection(ws), out _));
             body.Children.Add(Section("\uE708", "Night color", NightStateText(), s.NightOpen, "Warmer color after sunset", () => { s.NightOpen = !s.NightOpen; s.Save(); },
-                () => NightBlock(ws), out nightState));
+                () => NightBlock(ws), out nightState, s.NightOn, SetNight));
             body.Children.Add(Section("\uE706", "Auto brightness", AutoStateText(), s.AutoOpen, "Brightness rises and falls with the sun", () => { s.AutoOpen = !s.AutoOpen; s.Save(); },
-                () => AutoBlock(ws), out autoState));
+                () => AutoBlock(ws), out autoState, s.AutoOn, on => SetAuto(on, ws)));
             body.Children.Add(Section("\uE771", "Day/night theme", ThemeStateText(), s.ThemeOpen, "Light theme by day, dark at night: mode, accent color, wallpaper, mouse pointer",
-                () => { s.ThemeOpen = !s.ThemeOpen; s.Save(); }, ThemeBlock, out themeState));
+                () => { s.ThemeOpen = !s.ThemeOpen; s.Save(); }, ThemeBlock, out themeState, s.ThemeOn, SetTheme, fade: false));
         }
 
         var presets = new StackPanel();
@@ -314,6 +376,15 @@ sealed class Flyout : Window
         foot.Children.OfType<Button>().First().Focus();   // the button just pressed was replaced
     }
 
+    /// <summary>Settings, at the ZIP code.</summary>
+    void ShowLocation()
+    {
+        if (animating) return;
+        Turn(true);
+        if (Inside<TextBox>(body).FirstOrDefault(b => System.Windows.Automation.AutomationProperties.GetName(b) == "ZIP code") is not { } box) return;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () => { box.BringIntoView(); box.Focus(); box.SelectAll(); });
+    }
+
     public void ShowSettings()
     {
         ShowFlyout();
@@ -371,6 +442,9 @@ sealed class Flyout : Window
             App.StartsWithWindows, on => { App.SetStartup(on); s.StartAsked = true; });
         Option(windows, "Show in Start menu", "So you can find it by searching in Windows.",
             App.InStartMenu, on => { App.SetInStartMenu(on); s.MenuAsked = true; });
+        var trayHint = Text("To keep the icon in view, drag it from the ^ arrow by the clock onto the taskbar. Windows only lets you do that yourself.", 11, "Dim"); trayHint.TextWrapping = TextWrapping.Wrap; trayHint.Margin = new Thickness(0, 6, 0, 6);
+        windows.Children.Add(trayHint);
+
 
         if (About.ProjectUrl != "")
         {
@@ -645,9 +719,68 @@ sealed class Flyout : Window
 
     void Selected(Button b) { b.Tag = "on"; b.SetResourceReference(BackgroundProperty, "Accent"); b.SetResourceReference(ForegroundProperty, "OnAccent"); }
 
-    /// <summary>A card with a clickable header (icon, title, state, chevron) that opens and closes its content.</summary>
-    Border Section(string glyph, string title, string? state, bool open, string tip, Action toggle, Func<FrameworkElement> content, out TextBlock? stateText)
+    void SetNight(bool on)
     {
+        app.Settings.NightOn = on; app.Settings.Save();
+        if (!on) app.Night.Release();
+        app.Night.Update(force: true);
+    }
+
+    void SetAuto(bool on, List<MonitorWorker> ws)
+    {
+        var s = app.Settings;
+        if (on)
+            foreach (var w in ws.Where(w => w.Value != MonitorWorker.Unknown))
+            {
+                // First time: today's level becomes Day, a third of it Night.
+                int day = Math.Max(30, s.PresetBack != null && s.PresetBack.Values.TryGetValue(w.Key, out var usual) ? usual : w.Value);
+                s.AutoDay.TryAdd(w.Key, day);
+                s.AutoNight.TryAdd(w.Key, (int)Math.Round(day * .35));
+            }
+        s.AutoOn = on; s.Save();
+        if (on) app.Auto.Resume();
+    }
+
+    void SetTheme(bool on)
+    {
+        app.Settings.ThemeOn = on; app.Settings.Save();
+        if (on) app.Theme.Repair(); else app.Theme.Off();
+    }
+
+    /// <summary>A line of text with a small button after it.</summary>
+    StackPanel LineWith(string text, string button, string name, string tip, Action act)
+    {
+        var t = Text(text, 12, "Dim"); t.VerticalAlignment = VerticalAlignment.Center;
+        var b = Chip(button); b.FontSize = 11; b.Padding = new Thickness(8, 2, 8, 2); b.Margin = new Thickness(8, 0, 0, 0); b.ToolTip = tip;
+        System.Windows.Automation.AutomationProperties.SetName(b, name);
+        b.Click += (_, _) => act();
+        return new StackPanel { Orientation = Orientation.Horizontal, Children = { t, b } };
+    }
+
+    /// <summary>At the top of a section that's switched off, so its settings don't look like they're doing something.</summary>
+    FrameworkElement OffNote(Action turnOn)
+    {
+        var b = Chip("Turn on"); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(8, 0, 0, 0); b.VerticalAlignment = VerticalAlignment.Center;
+        Selected(b);
+        b.Click += (_, _) => turnOn();
+        DockPanel.SetDock(b, Dock.Right);
+        var t = Text("This is off, so nothing here is in use.", 12, "Fg"); t.TextWrapping = TextWrapping.Wrap; t.VerticalAlignment = VerticalAlignment.Center;
+        return new Border { Background = Res("ChipBg"), CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 6, 6, 6), Margin = new Thickness(0, 2, 0, 8), Child = new DockPanel { Children = { b, t } } };
+    }
+
+    /// <summary>A card with a clickable header (icon, title, state, chevron) that opens and closes its content. One that
+    /// can be on or off has a switch next to that, apart from it, so opening a section can't switch it by accident.</summary>
+    /// <param name="fade">Fade the content while it's off. False if the content does that itself.</param>
+    Border Section(string glyph, string title, string? state, bool open, string tip, Action toggle, Func<FrameworkElement> content, out TextBlock? stateText,
+        bool? on = null, Action<bool>? set = null, bool fade = true)
+    {
+        string switchName = title + ", on or off";
+        void Switch(bool to)
+        {
+            set!(to);
+            Rebuild();
+            Inside<CheckBox>(body).FirstOrDefault(c => System.Windows.Automation.AutomationProperties.GetName(c) == switchName)?.Focus();   // the one just used was replaced
+        }
         var head = new DockPanel { LastChildFill = true };
         // one chevron, turned: pointing right when closed, down when open
         var spin = new RotateTransform(open ? 90 : 0);
@@ -667,11 +800,32 @@ sealed class Flyout : Window
         var btn = Chip(""); btn.Content = head; btn.Background = Brushes.Transparent; btn.Margin = new Thickness(0);
         btn.Padding = new Thickness(12, 9, 12, 9); btn.HorizontalAlignment = HorizontalAlignment.Stretch; btn.ToolTip = tip;
         System.Windows.Automation.AutomationProperties.SetName(btn, title);
-        var panel = new StackPanel { Children = { btn } };
+        FrameworkElement top = btn;
+        if (on is bool isOn)
+        {
+            var sw = new CheckBox { Style = (Style)app.Resources["Switch"], IsChecked = isOn, Margin = new Thickness(8, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = isOn ? "On. Switch it off; its settings are kept" : "Off. Switch it on" };
+            System.Windows.Automation.AutomationProperties.SetName(sw, switchName);
+            void Flip(object _, RoutedEventArgs e)
+            {
+                if (sw.IsChecked == isOn) return;
+                if (animating) { sw.IsChecked = isOn; return; }
+                Switch(!isOn);
+            }
+            sw.Checked += Flip; sw.Unchecked += Flip;
+            DockPanel.SetDock(sw, Dock.Right);
+            top = new DockPanel { Children = { sw, btn } };
+        }
+        var panel = new StackPanel { Children = { top } };
         Border? holder = null;   // clips the content while it slides open or shut
         Border Holder()
         {
             var c = content();
+            if (on == false)
+            {
+                if (fade) c.Opacity = .5;
+                c = new StackPanel { Children = { OffNote(() => Switch(true)), c } };
+            }
             c.Margin = new Thickness(12, 0, 12, 8);
             return new Border { ClipToBounds = true, Child = c };
         }
@@ -698,14 +852,14 @@ sealed class Flyout : Window
 
     bool animating;
 
-    /// <summary>Grows or shrinks a section's content, resizing the panel along with it (anchored at the
-    /// bottom, by the taskbar) in one move per frame so it doesn't shake.</summary>
+    /// <summary>Grows or shrinks a section's content, resizing the panel along with it (anchored by the
+    /// taskbar's clock) in one move per frame so it doesn't shake.</summary>
     void Slide(Border h, double from, double to, RotateTransform spin, double angle, Action done)
     {
         animating = true;
         var hwnd = new WindowInteropHelper(this).Handle;
         var dpi = VisualTreeHelper.GetDpi(this);
-        var wa = SystemParameters.WorkArea;
+        var wa = SystemParameters.WorkArea; int edge = TaskbarEdge();
         double chrome = ActualHeight - scroll.ActualHeight;                       // anything around the scroller
         double rest = scroll.ExtentHeight - h.ActualHeight;                      // everything but this section's content
         double startAngle = spin.Angle;
@@ -722,7 +876,8 @@ sealed class Flyout : Window
             spin.Angle = startAngle + (angle - startAngle) * e;
             // the window: as tall as the content wants, up to the screen limit
             double winH = chrome + Math.Min(rest + v, scroll.MaxHeight);
-            int px = (int)Math.Round((wa.Right - ActualWidth - 12) * dpi.DpiScaleX), py = (int)Math.Round((wa.Bottom - winH - 12) * dpi.DpiScaleY);
+            var at = Corner(edge, wa, ActualWidth, winH);
+            int px = (int)Math.Round(at.X * dpi.DpiScaleX), py = (int)Math.Round(at.Y * dpi.DpiScaleY);
             SetWindowPos(hwnd, IntPtr.Zero, px, py, (int)Math.Round(ActualWidth * dpi.DpiScaleX), (int)Math.Round(winH * dpi.DpiScaleY), 0x0004 | 0x0010);   // no z-order, no activate
             if (t >= 1)
             {
@@ -898,11 +1053,12 @@ sealed class Flyout : Window
             if (!pics.TryGetValue((w.Key, code), out var p)) continue;
             if (pic.TryGetValue(code, out var v))
             {
-                p.Slider.IsEnabled = w.State != MonState.Missing;
+                p.Slider.IsEnabled = w.State != MonState.Missing && !(w.GainsLocked && code != Ddc.Contrast);
+                p.Slider.Opacity = p.Slider.IsEnabled ? 1 : .35;
                 if (!p.Slider.IsMouseCaptureWithin)
                 {
                     syncing = true; p.Slider.Maximum = v.Max; p.Slider.Value = v.Cur; syncing = false;
-                    p.Value.Text = v.Cur.ToString();
+                    p.Value.Text = w.GainsLocked && code != Ddc.Contrast ? "–" : v.Cur.ToString();
                 }
             }
             else { p.Slider.IsEnabled = false; p.Value.Text = w.PictureTried ? "n/a" : "–"; }
@@ -918,9 +1074,34 @@ sealed class Flyout : Window
                 else { b.Tag = null; b.SetResourceReference(BackgroundProperty, "ChipBg"); b.SetResourceReference(ForegroundProperty, "Fg"); }
             }
         }
-        if (reverts.TryGetValue(w.Key, out var rv)) rv.Visibility = w.PictureChanged ? Visibility.Visible : Visibility.Hidden;
+        if (reverts.TryGetValue(w.Key, out var rv))
+        {
+            rv.Locked.Text = w.GainsIgnored ? "This monitor ignored that. Red, green and blue may only work in the User or Custom color mode in its own menu."
+                : "This monitor only lets red, green and blue change in Custom.";
+            rv.Locked.Visibility = w.GainsLocked ? Visibility.Visible : Visibility.Collapsed;
+            bool changed = w.PictureChanged;
+            rv.Button.IsEnabled = changed; rv.Button.Opacity = changed ? 1 : .4;
+            rv.About.Text = OriginalText(w, changed);
+            rv.Button.Visibility = rv.About.Visibility = rv.About.Text == "" ? Visibility.Collapsed : Visibility.Visible;
+        }
     }
 
+    /// <summary>What "Restore original" goes back to, and when that was saved.</summary>
+    string OriginalText(MonitorWorker w, bool changed)
+    {
+        if (!app.Settings.Originals.TryGetValue(w.Key, out var o)) return "";
+        var parts = new List<string>();
+        int? V(byte code) => o.Values.TryGetValue(code.ToString("X2"), out var v) ? v : null;
+        if (V(Ddc.Contrast) is int c) parts.Add($"contrast {c}");
+        string? preset = V(MonitorWorker.PresetCode) is int p ? w.ColorPresets?.FirstOrDefault(x => x.Read == p).Name : null;
+        if (preset != null) parts.Add($"{preset} color");
+        else if (w.ColorPresets != null && V(MonitorWorker.PresetCode) != null) parts.Add("color preset not known until you've tried it above");
+        if ((preset == null && w.ColorPresets == null || preset == MonitorWorker.CustomPreset) && V(0x16) is int r && V(0x18) is int g && V(0x1A) is int b) parts.Add($"RGB {r}/{g}/{b}");
+        if (parts.Count == 0) return "";
+        return $"Original: {string.Join(", ", parts)}\nSaved {o.Saved:MMM d, yyyy}{(changed ? "" : ". That's how it is now.")}";
+    }
+
+    bool ownLate;   // auto brightness's own Late times were asked for, even if they're still the same
     Button? resumeBtn;
     TextBlock? nightState, autoState;
     TextBlock? autoStatus;
@@ -928,6 +1109,24 @@ sealed class Flyout : Window
     const double GraphW = 300, GraphH = 64;
     double graphLo;   // brightness at the graph's bottom edge (0, or lower if a level uses extra dimming)
     double GraphY(double v) => (1 - (v - graphLo) / (100 - graphLo)) * GraphH;
+
+    static string ClockText(int minutes) => DateTime.Today.AddMinutes(minutes).ToString("t");
+
+    /// <summary>Reads a time however it's typed: 10:00 PM, 10pm, 22:00, 2200 or 22.</summary>
+    static bool TryClock(string text, out int minutes)
+    {
+        minutes = 0;
+        var t = text.Trim();
+        if (t.Length is > 0 and <= 4 && t.All(char.IsAsciiDigit))
+        {
+            int n = int.Parse(t), h = t.Length <= 2 ? n : n / 100, m = t.Length <= 2 ? 0 : n % 100;
+            minutes = h * 60 + m;
+            return h < 24 && m < 60;
+        }
+        if (!DateTime.TryParse(t, System.Globalization.CultureInfo.CurrentCulture, System.Globalization.DateTimeStyles.NoCurrentDateDefault, out var d) || d.Date != DateTime.MinValue) return false;
+        minutes = d.Hour * 60 + d.Minute;
+        return true;
+    }
 
     string AutoStateText()
     {
@@ -949,7 +1148,7 @@ sealed class Flyout : Window
     string AutoStatusText()
     {
         var s = app.Settings;
-        if (s.Latitude == null) return "Set a location under Night color first.";
+        if (s.Latitude == null) return "Set your location in Settings first.";
         var t = DateTime.Now;
         var now = string.Join(" · ", app.Workers.Values.OrderBy(w => w.Name).Select(w => $"{w.Name} {Label(app.Auto.Value(w.Key, t))}"));
         var line = $"Now {now} ({Phase(t)})";
@@ -976,32 +1175,10 @@ sealed class Flyout : Window
         var s = app.Settings;
         var block = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
 
-        var onOff = new WrapPanel();
-        foreach (var (label, on) in new[] { ("On", true), ("Off", false) })
-        {
-            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6);
-            if (s.AutoOn == on) Selected(b);
-            b.Click += (_, _) =>
-            {
-                if (on)
-                    foreach (var w in ws.Where(w => w.Value != MonitorWorker.Unknown))
-                    {
-                        // First time: today's level becomes Day, a third of it Night.
-                        int day = Math.Max(30, s.PresetBack != null && s.PresetBack.Values.TryGetValue(w.Key, out var usual) ? usual : w.Value);
-                        s.AutoDay.TryAdd(w.Key, day);
-                        s.AutoNight.TryAdd(w.Key, (int)Math.Round(day * .35));
-                    }
-                s.AutoOn = on; s.Save();
-                if (on) app.Auto.Resume();
-                Rebuild();
-            };
-            onOff.Children.Add(b);
-        }
-        resumeBtn = Chip("Resume"); resumeBtn.FontSize = 12; resumeBtn.Padding = new Thickness(12, 3, 12, 3); resumeBtn.Margin = new Thickness(6, 0, 6, 6);
+        resumeBtn = Chip("Resume"); resumeBtn.FontSize = 12; resumeBtn.Padding = new Thickness(12, 3, 12, 3); resumeBtn.Margin = new Thickness(0, 0, 6, 6);
         resumeBtn.ToolTip = "Follow the sun again now";
         resumeBtn.Click += (_, _) => { if (s.ActivePreset != null) { EndPreset(); Rebuild(); } else app.Auto.Resume(); };
-        onOff.Children.Add(resumeBtn);
-        block.Children.Add(onOff);
+        block.Children.Add(new WrapPanel { Children = { resumeBtn } });
 
         autoStatus = Text("", 12, "Dim"); autoStatus.TextWrapping = TextWrapping.Wrap; autoStatus.Margin = new Thickness(0, 0, 0, 6);
         block.Children.Add(autoStatus);
@@ -1010,14 +1187,24 @@ sealed class Flyout : Window
         var day0 = DateTime.Today;
         var keys = ws.Select(w => w.Key).ToList();
         var vals = keys.ToDictionary(k => k, _ => new double[1441]);
-        var el = new double[1441];
+        double[] el = new double[1441], level = new double[1441], late = new double[1441];
+        double levelFor = double.NaN;   // the "Day by" setting that level was worked out with
+        void Work()
+        {
+            if (levelFor != s.AutoFullFrac)
+            {
+                levelFor = s.AutoFullFrac;
+                for (int m = 0; m <= 1440; m++) { var t = day0.AddMinutes(m); level[m] = app.Auto.Level(t); late[m] = app.Auto.LateAmount(t); }
+            }
+            foreach (var k in keys) for (int m = 0; m <= 1440; m++) vals[k][m] = app.Auto.Value(k, level[m], late[m]);
+            graphLo = Math.Min(0, keys.Count == 0 ? 0 : keys.Min(k => vals[k].Min()));
+        }
+        Work();
         for (int m = 0; m <= 1440; m++)
         {
             var t = day0.AddMinutes(m);
-            foreach (var k in keys) vals[k][m] = app.Auto.Value(k, t);
             el[m] = s.Latitude is double la && s.Longitude is double lo ? NightColor.SunElevation(t.ToUniversalTime(), la, lo) : 0;
         }
-        graphLo = Math.Min(0, keys.Count == 0 ? 0 : keys.Min(k => vals[k].Min()));
         static double X(int m) => m / 1440.0 * GraphW;
         string Clock(int m) => day0.AddMinutes(m).ToString("t");
         // Sunrise/sunset: the sun's top edge at the horizon (-0.83°, with refraction).
@@ -1040,10 +1227,17 @@ sealed class Flyout : Window
         foreach (var m in new[] { sunUp, sunDown }) if (m is int mm) canvas.Children.Add(VLine(X(mm), .8, true));
         // one line per monitor: orange, a lighter gold, then colors that are easy to tell apart
         var colors = new[] { Color.FromRgb(0xF0, 0x9A, 0x3E), Color.FromRgb(0xF5, 0xC8, 0x6A), Color.FromRgb(0xE0, 0x6C, 0x5A), Color.FromRgb(0x4C, 0x9A, 0xE8), Color.FromRgb(0x4F, 0xB0, 0x7A), Color.FromRgb(0xA9, 0x7B, 0xD6) };
+        var lines = new Dictionary<string, System.Windows.Shapes.Polyline>();
+        void Curve(string k)
+        {
+            var points = new PointCollection(361);
+            for (int m = 0; m <= 1440; m += 4) points.Add(new Point(X(m), GraphY(vals[k][m])));
+            lines[k].Points = points;
+        }
         for (int i = keys.Count - 1; i >= 0; i--)
         {
             var line = new System.Windows.Shapes.Polyline { StrokeThickness = 2, Stroke = new SolidColorBrush(colors[i % colors.Length]), IsHitTestVisible = false };
-            for (int m = 0; m <= 1440; m += 4) line.Points.Add(new Point(X(m), GraphY(vals[keys[i]][m])));
+            lines[keys[i]] = line; Curve(keys[i]);
             canvas.Children.Add(line);
         }
         nowDot = new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, Fill = Res("Fg"), IsHitTestVisible = false };
@@ -1066,17 +1260,18 @@ sealed class Flyout : Window
         foreach (var (h, txt) in new[] { (0, "12 AM"), (6, "6 AM"), (12, "noon"), (18, "6 PM"), (24, "12 AM") }) Place(axis, txt, X(h * 60), 44);
 
         // The day in one line: when it brightens and reaches Day, when it's back to Evening, and Late.
-        string summary = "";
-        if (s.Latitude != null)
+        string Summary()
         {
-            var lv = Enumerable.Range(0, 1441).Select(m => app.Auto.Level(day0.AddMinutes(m))).ToArray();
+            if (s.Latitude == null) return "";
+            var lv = level;
             int up = Array.FindIndex(lv, v => v > .005), full = Array.FindIndex(lv, v => v >= .995);
             int fullEnd = Array.FindLastIndex(lv, v => v >= .995), down = Array.FindLastIndex(lv, v => v > .005);
             string Hm12(int m) => day0.AddMinutes(m).ToString("t");
-            summary = up < 0 ? "The sun stays too low today: Evening all day."
+            var summary = up < 0 ? "The sun stays too low today: Evening all day."
                 : $"Brightens {Clock(up)} – {Clock(full)} · Day until {Clock(fullEnd)} · Evening by {Clock(down + 1)}";
-            summary += $" · Late {Hm12(app.Auto.LateFrom)} – {Hm12(app.Auto.LateTo)}";
+            return summary + $" · Late {Hm12(app.Auto.LateFrom)} – {Hm12(app.Auto.LateTo)}";
         }
+        string summary = Summary();
         // Two lines tall whatever it says, so hovering doesn't resize the panel (which made the graph jump).
         var info = Text(summary, 11, "Dim"); info.TextWrapping = TextWrapping.Wrap; info.Margin = new Thickness(34, 2, 0, 6); info.Width = GraphW;
         info.Height = 2 * 11 * 1.34; info.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -1107,6 +1302,23 @@ sealed class Flyout : Window
         block.Children.Add(axis);
         block.Children.Add(info);
 
+        // A slider moved: the lines, the dot and the times follow it, once per frame however fast it goes.
+        bool drawing = false;
+        void Redraw()
+        {
+            if (drawing) return;
+            drawing = true;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, () =>
+            {
+                drawing = false;
+                Work();
+                foreach (var k in keys) Curve(k);
+                nl.Text = graphLo < 0 ? Label((int)graphLo) : "0";
+                info.Text = summary = Summary();
+                UpdateAuto();
+            });
+        }
+
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
         grid.ColumnDefinitions.Add(new ColumnDefinition());
@@ -1119,8 +1331,8 @@ sealed class Flyout : Window
             var value = Text(show(val), 13, "Fg"); value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Right;
             var sl = new Slider { Height = 26, Minimum = min, Maximum = max, Value = val };
             System.Windows.Automation.AutomationProperties.SetName(sl, "Auto " + name);
-            sl.ValueChanged += (_, e) => { value.Text = show(e.NewValue); set(e.NewValue); s.Save(); if (s.AutoOn) app.Auto.Resume(); };
-            sl.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => Rebuild()));   // redraw the curve
+            sl.ValueChanged += (_, e) => { value.Text = show(e.NewValue); set(e.NewValue); s.Save(); if (s.AutoOn) app.Auto.Resume(); Redraw(); };
+            sl.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => Rebuild()));   // a Late that wasn't set follows Evening, so its slider may have to move
             Grid.SetRow(label, row); Grid.SetRow(sl, row); Grid.SetRow(value, row);
             Grid.SetColumn(sl, 1); Grid.SetColumn(value, 2);
             grid.Children.Add(label); grid.Children.Add(sl); grid.Children.Add(value);
@@ -1140,7 +1352,7 @@ sealed class Flyout : Window
             Row("Evening", "Brightness after dusk; below 0 uses extra dimming", -100, 100, app.Auto.EveningOf(w.Key), v => Label((int)v), v => s.AutoNight[w.Key] = (int)v);
             Row("Late", "Brightness from the Late time until morning (never brighter than Evening)", -100, 100, app.Auto.LateOf(w.Key), v => Label((int)v), v => s.AutoLate[w.Key] = (int)v);
         }
-        if (ws.Count > 1) Heading(ws.Count == 2 ? "Both" : "All");
+        Heading("Timing");
         // How long the sun-following part takes: Day is reached at this time today.
         string DayBy(double f)
         {
@@ -1156,14 +1368,16 @@ sealed class Flyout : Window
 
         TextBox Box(int minutes, string name, Action<int> set)
         {
-            var box = new TextBox { Text = $"{minutes / 60:00}:{minutes % 60:00}", Width = 52, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(6, 0, 6, 0), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
+            var box = new TextBox { Text = ClockText(minutes), Width = 70, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(6, 0, 6, 0), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
             System.Windows.Automation.AutomationProperties.SetName(box, name);
             void Commit()
             {
-                if (TimeSpan.TryParse(box.Text.Trim(), out var ts) && ts >= TimeSpan.Zero && ts < TimeSpan.FromDays(1))
+                if (TryClock(box.Text, out int at))
                 {
-                    if ((int)ts.TotalMinutes == minutes) return;
-                    set((int)ts.TotalMinutes); s.Save(); if (s.AutoOn) app.Auto.Resume(); Rebuild();
+                    if (at == minutes) { box.Text = ClockText(minutes); box.BorderBrush = Res("TrackBg"); return; }
+                    minutes = at; box.Text = ClockText(at); box.BorderBrush = Res("TrackBg");
+                    set(at); s.Save(); if (s.AutoOn) app.Auto.Resume();
+                    Dispatcher.BeginInvoke(Refresh);   // it may have been clicking something else that ended the typing: that goes first
                 }
                 else box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
             }
@@ -1171,16 +1385,33 @@ sealed class Flyout : Window
             box.LostKeyboardFocus += (_, _) => Commit();
             return box;
         }
-        var times = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-        times.Children.Add(Text("Late from", 12, "Dim"));
-        times.Children.Add(Box(app.Auto.LateFrom, "Late from", v => s.AutoLateFrom = v));
-        times.Children.Add(Text("to", 12, "Dim"));
-        times.Children.Add(Box(app.Auto.LateTo, "Late until", v => s.AutoLateTo = v));
-        foreach (var c in times.Children.OfType<TextBlock>()) c.VerticalAlignment = VerticalAlignment.Center;
-        block.Children.Add(times);
+        // A row like the ones above it.
+        grid.RowDefinitions.Add(new RowDefinition());
+        var lateName = Text("Late", 13, "Fg"); lateName.VerticalAlignment = VerticalAlignment.Center; lateName.ToolTip = "When the Late brightness is used";
+        FrameworkElement times;
+        bool same = app.Auto.LateFrom == s.BedtimeMin && app.Auto.LateTo == s.WakeMin;
+        if (same && !ownLate) s.AutoLateFrom = s.AutoLateTo = null;   // so it follows when those times change
+        if (same && !ownLate)
+            times = LineWith($"{ClockText(s.BedtimeMin)} to {ClockText(s.WakeMin)}, like night color", "Change", "Change Late for auto brightness", "Use other times for brightness than for night color", () => { ownLate = true; Rebuild(); });
+        else
+        {
+            var boxes = new WrapPanel { Margin = new Thickness(-6, 0, 0, 0) };
+            boxes.Children.Add(Box(app.Auto.LateFrom, "Late from", v => { s.AutoLateTo = app.Auto.LateTo; s.AutoLateFrom = v; }));
+            boxes.Children.Add(Text("to", 12, "Dim"));
+            boxes.Children.Add(Box(app.Auto.LateTo, "Late until", v => { s.AutoLateFrom = app.Auto.LateFrom; s.AutoLateTo = v; }));
+            foreach (var c in boxes.Children.OfType<TextBlock>()) c.VerticalAlignment = VerticalAlignment.Center;
+            var follow = Chip("Like night color"); follow.FontSize = 11; follow.Padding = new Thickness(8, 2, 8, 2); follow.Margin = new Thickness(0, 0, 0, 0); follow.VerticalAlignment = VerticalAlignment.Center;
+            follow.ToolTip = $"Go back to the times under Night color: {ClockText(s.BedtimeMin)} to {ClockText(s.WakeMin)}";
+            follow.Click += (_, _) => { ownLate = false; s.AutoLateFrom = s.AutoLateTo = null; s.Save(); if (s.AutoOn) app.Auto.Resume(); Rebuild(); };
+            boxes.Children.Add(follow);
+            times = boxes;
+        }
+        times.Margin = new Thickness(times.Margin.Left, 5, 0, 0);
+        Grid.SetRow(lateName, row); Grid.SetRow(times, row); Grid.SetColumn(times, 1); Grid.SetColumnSpan(times, 2);
+        grid.Children.Add(lateName); grid.Children.Add(times); row++;
 
-        var hint = Text("Follows the sun between Evening and Day, then eases down to Late at night. Moving a brightness slider by hand pauses this until the next sunrise or sunset; a preset pauses it while it's on.", 11, "Dim");
-        hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, 4, 0, 0);
+        var hint = Text("Changing brightness by hand pauses this until the next sunrise or sunset.", 11, "Dim");
+        hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, 8, 0, 0);
         block.Children.Add(hint);
         UpdateAuto();
         return block;
@@ -1188,6 +1419,7 @@ sealed class Flyout : Window
 
     TextBlock? themeState, themeStatus;
     FrameworkElement? admRow;
+    bool? shownHold;   // what the Follow the sun, Light and Dark buttons show
 
     Preset? PresetTheme => app.Settings.ActivePreset is { } n ? app.Settings.Presets.FirstOrDefault(p => p.Name == n && p.Dark != null) : null;
 
@@ -1204,18 +1436,22 @@ sealed class Flyout : Window
     {
         var t = app.Theme; var s = app.Settings;
         var lines = new List<string>();
-        if (t.Times(DateTime.Now) is { } tt) lines.Add($"Today: light from {tt.Light:t}, dark from {tt.Dark:t}");
-        else lines.Add("Set a location under Night color first.");
+        if (t.Times(DateTime.Now) == null) lines.Add("Set your location in Settings first.");
         if (PresetTheme is { } pt && t.Hold == null) lines.Add($"Held {(pt.Dark == true ? "dark" : "light")} while the preset “{pt.Name}” is on.");
-        if (t.Hold is bool h) lines.Add($"Held {(h ? "dark" : "light")} until {t.HoldUntil:t}, then back to the schedule.");
-        if (s.ThemeOn && t.Result != "") lines.Add(t.Result);
+        if (t.Hold is bool h) lines.Add($"Stays {(h ? "dark" : "light")} until {t.HoldUntil:t}, then follows the sun again.");
+        if (s.ThemeOn && t.Failed) lines.Add(t.Result);
         return string.Join("\n", lines);
     }
 
     public void UpdateTheme()
     {
         if (themeState != null) themeState.Text = ThemeStateText();
-        if (themeStatus != null) themeStatus.Text = ThemeStatusText();
+        if (themeStatus != null)
+        {
+            themeStatus.Text = ThemeStatusText();
+            themeStatus.Visibility = themeStatus.Text == "" ? Visibility.Collapsed : Visibility.Visible;
+            if (shownHold != app.Theme.Hold) { shownHold = app.Theme.Hold; Refresh(); }   // it ran out: another button is the one that's on
+        }
         if (admRow != null) admRow.Visibility = app.Settings.ThemeOn && ThemeSwitch.AdmSwitching() ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -1318,7 +1554,7 @@ sealed class Flyout : Window
             else if (missing)
             {
                 bool other = may && !now && !wallAsked.Contains(slot);
-                Line(!s.ThemeWallpaper ? "Off" : t.PaintFailed ? "Couldn't make it. Check the folder, or try New pair." : !may ? "Shown once this is on" : other ? $"Only {(s.WallOnline ? "downloaded" : "painted")} when it's needed." : "Not there yet. Open the panel again in a minute to retry.");
+                Line(!s.ThemeWallpaper ? "Off" : t.PaintFailed ? "Couldn't make it. Check the folder, or try New pair." : !may ? "Downloaded once you use them." : other ? $"Only {(s.WallOnline ? "downloaded" : "painted")} when it's needed." : "Not there yet. Open the panel again in a minute to retry.");
                 if (other)
                 {
                     var b = Chip("Preview"); b.FontSize = 12; b.Padding = new Thickness(10, 3, 10, 3); b.Margin = new Thickness(0, 4, 0, 2); b.HorizontalAlignment = HorizontalAlignment.Left;
@@ -1346,6 +1582,15 @@ sealed class Flyout : Window
         }
     }
 
+    /// <summary>Accent colors from Windows' own list, eight to a row.</summary>
+    static readonly uint[] Palette =
+    {
+        0xFFB900, 0xFF8C00, 0xF7630C, 0xCA5010, 0xDA3B01, 0xEF6950, 0xD13438, 0xFF4343,
+        0xE74856, 0xE81123, 0xEA005E, 0xC30052, 0xE3008C, 0xBF0077, 0xC239B3, 0x9A0089,
+        0x0078D4, 0x0063B1, 0x8E8CD8, 0x6B69D6, 0x8764B8, 0x744DA9, 0xB146C2, 0x881798,
+        0x0099BC, 0x2D7D9A, 0x00B7C3, 0x038387, 0x00B294, 0x018574, 0x00CC6A, 0x107C10,
+    };
+
     FrameworkElement ThemeBlock()
     {
         var s = app.Settings; var t = app.Theme;
@@ -1359,17 +1604,13 @@ sealed class Flyout : Window
         }
         void Save() { s.Save(); if (s.ThemeOn) t.Repair(); }
 
-        block.Children.Add(new WrapPanel { Children = {
-            SmallChip("On", s.ThemeOn, null, () => { s.ThemeOn = true; s.Save(); t.Repair(); }),
-            SmallChip("Off", !s.ThemeOn, null, () => { s.ThemeOn = false; s.Save(); t.Off(); }) } });
         if (s.ThemeOn)
         {
             var acts = new WrapPanel();
-            bool dark = t.WantDark == true;
-            acts.Children.Add(SmallChip("Light now", t.Hold == false, "Stay light until the next scheduled switch", () => t.SetHold(false)));
-            acts.Children.Add(SmallChip("Dark now", t.Hold == true, "Stay dark until the next scheduled switch", () => t.SetHold(true)));
-            if (t.Hold != null) acts.Children.Add(SmallChip("Back to schedule", false, null, () => t.SetHold(null)));
-            acts.Children.Add(SmallChip("Fix now", false, "Set everything again, even what already looks right", () => t.Force()));
+            shownHold = t.Hold;
+            acts.Children.Add(SmallChip("Follow the sun", t.Hold == null, "Light by day, dark at night", () => t.SetHold(null)));
+            acts.Children.Add(SmallChip("Light", t.Hold == false, "Light now, until the next switch", () => t.SetHold(false)));
+            acts.Children.Add(SmallChip("Dark", t.Hold == true, "Dark now, until the next switch", () => t.SetHold(true)));
             block.Children.Add(acts);
         }
         themeStatus = Text(ThemeStatusText(), 12, "Dim"); themeStatus.TextWrapping = TextWrapping.Wrap; themeStatus.Margin = new Thickness(0, 0, 0, 6);
@@ -1391,9 +1632,11 @@ sealed class Flyout : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(124) });
         int row = 0;
         bool sectionOn = true;   // the rows under a switch that's off are dimmed and can't be clicked
+        bool faded = !s.ThemeOn;  // not in use, but can be set up already
         void Add(UIElement label, UIElement content, UIElement? right = null)
         {
             if (!sectionOn) foreach (var x in new[] { label, content, right }) if (x != null) { x.Opacity = .4; x.IsEnabled = false; }
+            if (sectionOn && faded) foreach (var x in new[] { label, content, right }) if (x != null) x.Opacity = .5;
             grid.RowDefinitions.Add(new RowDefinition());
             Grid.SetRow(label, row); grid.Children.Add(label);
             Grid.SetRow(content, row); Grid.SetColumn(content, 1); if (right == null) Grid.SetColumnSpan(content, 2); grid.Children.Add(content);
@@ -1421,25 +1664,38 @@ sealed class Flyout : Window
         }
         void Offset(string name, string after, int val, Action<int> set)
         {
-            var value = Text("", 11, "Fg"); value.VerticalAlignment = VerticalAlignment.Center; value.TextAlignment = TextAlignment.Right;
-            string Show(int v) => v == 0 ? $"at {after}" : $"{Math.Abs(v)} min {(v > 0 ? "after" : "before")} {after}";
-            value.Text = Show(val);
+            var clock = Text("", 13, "Fg"); clock.TextAlignment = TextAlignment.Right;
+            var than = Text("", 10, "Dim"); than.TextAlignment = TextAlignment.Right;
+            var value = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 0, 2), Children = { clock, than } };
+            void Show(int v)   // today's time, and how it follows from the sun
+            {
+                clock.Text = t.Times(DateTime.Now) is { } at ? $"{(after == "sunset" ? at.Dark : at.Light):t}" : "";
+                than.Text = v == 0 ? $"at {after}" : $"{Math.Abs(v)} min {(v > 0 ? "after" : "before")} {after}";
+            }
+            Show(val);
             var sl = new Slider { Height = 26, Minimum = -60, Maximum = 120, TickFrequency = 5, SmallChange = 5, LargeChange = 15, Value = val };
             System.Windows.Automation.AutomationProperties.SetName(sl, "Theme " + name);
-            sl.ValueChanged += (_, e) => { int v = (int)e.NewValue; value.Text = Show(v); set(v); s.Save(); };
+            sl.ValueChanged += (_, e) => { int v = (int)e.NewValue; set(v); Show(v); s.Save(); };
             sl.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => { if (s.ThemeOn) t.Repair(); UpdateTheme(); }));
             Add(L(name), sl, value);
         }
-        Offset("Dark", "sunset", s.DarkOffsetMin, v => s.DarkOffsetMin = v);
         Offset("Light", "sunrise", s.LightOffsetMin, v => s.LightOffsetMin = v);
+        Offset("Dark", "sunset", s.DarkOffsetMin, v => s.DarkOffsetMin = v);
 
+        Head("Light/dark mode", s.ThemeMode, v => s.ThemeMode = v);
         Head("Accent color", s.ThemeAccent, v => s.ThemeAccent = v);
         UIElement Hex(string name, Func<string> get, Action<string> set)
         {
             var p = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 0, 2) };
-            var sw = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 8, 0), BorderBrush = Res("TrackBg"), BorderThickness = new Thickness(1) };
-            void Paint() { if (ThemeSwitch.ParseHex(get()) is uint c) sw.Background = new SolidColorBrush(Color.FromRgb((byte)(c >> 16), (byte)(c >> 8), (byte)c)); }
-            Paint();
+            var sw = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(4), BorderBrush = Res("TrackBg"), BorderThickness = new Thickness(1) };
+            static Brush Fill(uint c) => new SolidColorBrush(Color.FromRgb((byte)(c >> 16), (byte)(c >> 8), (byte)c));
+            var picks = new WrapPanel { Width = 8 * 29, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 2) };
+            void Paint()
+            {
+                if (ThemeSwitch.ParseHex(get()) is not uint c) return;
+                sw.Background = Fill(c);
+                foreach (var x in picks.Children.OfType<Button>()) x.BorderBrush = x.Tag is uint u && u == c ? Res("Fg") : Brushes.Transparent;
+            }
             var box = new TextBox { Text = get(), Width = 76, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg") };
             System.Windows.Automation.AutomationProperties.SetName(box, name);
             void Commit()
@@ -1449,13 +1705,33 @@ sealed class Flyout : Window
             }
             box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Commit(); } };
             box.LostKeyboardFocus += (_, _) => Commit();
-            p.Children.Add(sw); p.Children.Add(box);
-            return p;
+            // The block opens the palette; picking a color closes it again.
+            picks.Visibility = Visibility.Collapsed;
+            var arrow = Text("\uE70D", 8, "Dim"); arrow.FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"); arrow.VerticalAlignment = VerticalAlignment.Center; arrow.Margin = new Thickness(6, 0, 0, 0);
+            var open = Chip(""); open.Padding = new Thickness(5, 4, 7, 4); open.Margin = new Thickness(0, 0, 8, 0); open.ToolTip = "Pick a color";
+            open.Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { sw, arrow } };
+            System.Windows.Automation.AutomationProperties.SetName(open, name + " palette");
+            void Open(bool on) { picks.Visibility = on ? Visibility.Visible : Visibility.Collapsed; arrow.Text = on ? "\uE70E" : "\uE70D"; }
+            open.Click += (_, _) => Open(picks.Visibility != Visibility.Visible);
+            foreach (var color in Palette)
+            {
+                var pick = Chip(""); pick.Tag = color; pick.Padding = new Thickness(2); pick.Margin = new Thickness(0, 0, 3, 3); pick.BorderThickness = new Thickness(2); pick.Background = Brushes.Transparent;
+                pick.Content = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(4), Background = Fill(color) };
+                pick.ToolTip = $"#{color:X6}";
+                System.Windows.Automation.AutomationProperties.SetName(pick, $"{name} #{color:X6}");
+                pick.Click += (_, _) => { box.Text = $"#{color:X6}"; Commit(); Open(false); open.Focus(); };
+                picks.Children.Add(pick);
+            }
+            p.Children.Add(open); p.Children.Add(box);
+            Paint();
+            return new StackPanel { Children = { p, picks } };
         }
-        Add(L("Day"), Hex("Day accent", () => s.AccentDay, v => s.AccentDay = v));
-        Add(L("Night"), Hex("Night accent", () => s.AccentNight, v => s.AccentNight = v));
+        TextBlock Up(string text) { var x = L(text); x.VerticalAlignment = VerticalAlignment.Top; x.Margin = new Thickness(0, 7, 0, 0); return x; }   // stays by the block when the palette opens
+        Add(Up("Day"), Hex("Day accent", () => s.AccentDay, v => s.AccentDay = v));
+        Add(Up("Night"), Hex("Night accent", () => s.AccentNight, v => s.AccentNight = v));
 
         Head("Wallpaper", s.ThemeWallpaper, v => s.ThemeWallpaper = v);
+        faded = false;   // these can be looked at, and put to use from here, with the theme off
         void Wall(string name, Func<string> get, Action<string> set)
         {
             var path = get();
@@ -1492,9 +1768,10 @@ sealed class Flyout : Window
             wallPreviews = new StackPanel { Margin = new Thickness(0, 4, 0, 4) };
             FillPreviews();
             Add(new Border(), wallPreviews);
-            var acts = new WrapPanel { Children = {
-                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Generate a different day and night picture for today", () => { Crew.Hurry(); t.ForgetPaintFailure(); t.NewPair(); }),
-                SmallChip("Open folder", false, WallpaperMaker.Folder, () => { System.IO.Directory.CreateDirectory(WallpaperMaker.Folder); System.Diagnostics.Process.Start("explorer.exe", WallpaperMaker.Folder); }) } };
+            var acts = new WrapPanel();
+            if (s.ThemeOn || !s.WallOnline) acts.Children.Add(   // nothing is downloaded before that
+                SmallChip("New pair", false, s.WallOnline ? "Pick a different day and night picture for today" : "Generate a different day and night picture for today", () => { Crew.Hurry(); t.ForgetPaintFailure(); t.NewPair(); }));
+            acts.Children.Add(SmallChip("Open folder", false, WallpaperMaker.Folder, () => { System.IO.Directory.CreateDirectory(WallpaperMaker.Folder); System.Diagnostics.Process.Start("explorer.exe", WallpaperMaker.Folder); }));
             Add(new Border(), acts);
         }
         else
@@ -1502,6 +1779,18 @@ sealed class Flyout : Window
             Wall("Day", () => s.WallDay, v => s.WallDay = v);
             Wall("Night", () => s.WallNight, v => s.WallNight = v);
         }
+        if (!s.ThemeOn)
+        {
+            // Only the wallpaper: picking one shouldn't also turn Windows dark or change its colors.
+            var use = SmallChip("Use these wallpapers", true, "Puts the day or night one up now and switches between them with the sun. Light/dark mode, accent color and mouse pointer stay as they are.", () =>
+            {
+                s.ThemeWallpaper = true; s.ThemeMode = s.ThemeAccent = s.ThemePointer = false;
+                SetTheme(true);
+            });
+            use.HorizontalAlignment = HorizontalAlignment.Left;
+            Add(new Border(), use);
+        }
+        faded = !s.ThemeOn;
 
         Head("Mouse pointer", s.ThemePointer, v => s.ThemePointer = v);
         var schemes = ThemeSwitch.PointerSchemes();
@@ -1521,6 +1810,13 @@ sealed class Flyout : Window
         Pointer("Day", () => s.PointerDay, v => s.PointerDay = v);
         Pointer("Night", () => s.PointerNight, v => s.PointerNight = v);
         block.Children.Add(grid);
+        if (s.ThemeOn)
+        {
+            var again = SmallChip("Reapply", false, "Sets everything again, even what already looks right", () => t.Force()); again.Margin = new Thickness(8, 0, 0, 0);
+            DockPanel.SetDock(again, Dock.Right);
+            var wrong = Text("Something not switching right?", 11, "Dim"); wrong.VerticalAlignment = VerticalAlignment.Center;
+            block.Children.Add(new DockPanel { Margin = new Thickness(0, 10, 0, 0), Children = { again, wrong } });
+        }
         UpdateTheme();
         return block;
     }
@@ -1537,7 +1833,7 @@ sealed class Flyout : Window
     {
         var s = app.Settings;
         var lines = new List<string>();
-        if (s.Latitude == null) lines.Add("Set a location to follow the sun.");
+        if (s.Latitude == null) lines.Add("Set your location to follow the sun.");
         else
         {
             static string T(DateTime? t) => t?.ToString("t") ?? "–";
@@ -1564,21 +1860,6 @@ sealed class Flyout : Window
         var s = app.Settings;
         var block = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
 
-        var onOff = new WrapPanel();
-        foreach (var (label, on) in new[] { ("On", true), ("Off", false) })
-        {
-            var b = Chip(label); b.FontSize = 12; b.Padding = new Thickness(12, 3, 12, 3); b.Margin = new Thickness(0, 0, 6, 6);
-            if (s.NightOn == on) Selected(b);
-            b.Click += (_, _) =>
-            {
-                s.NightOn = on; s.Save();
-                if (!on) app.Night.Release();
-                app.Night.Update(force: true);
-                Rebuild();
-            };
-            onOff.Children.Add(b);
-        }
-        block.Children.Add(onOff);
         if (!(s.NightOn && NightColor.FluxRunning))   // the status line says it more firmly then
         {
             var other = Text("Using f.lux or Windows Night light? Turn it off first, so your screens aren't tinted twice.", 11, "Dim");
@@ -1647,49 +1928,37 @@ sealed class Flyout : Window
         TempRow("Late", "From bedtime until wake time", () => s.LateK, v => s.LateK = v);
         block.Children.Add(grid);
 
-        TextBox Box(string text, double width, string name, Func<string, bool> apply)
+        TextBox Box(string text, double width, string name, Func<string, bool> apply, Func<string>? read = null)
         {
             var box = new TextBox { Text = text, Width = width, FontSize = 12, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(6, 0, 6, 0), Background = Res("ChipBg"), Foreground = Res("Fg"), CaretBrush = Res("Fg"), BorderBrush = Res("TrackBg"), VerticalAlignment = VerticalAlignment.Center };
             System.Windows.Automation.AutomationProperties.SetName(box, name);
             void Commit()
             {
-                if (apply(box.Text)) { s.Save(); app.Night.Update(force: true); box.BorderBrush = Res("TrackBg"); UpdateNight(); }
+                if (apply(box.Text)) { if (read != null) box.Text = read(); s.Save(); app.Night.Update(force: true); box.BorderBrush = Res("TrackBg"); UpdateNight(); }
                 else box.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
             }
             box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Commit(); } };
             box.LostKeyboardFocus += (_, _) => Commit();
             return box;
         }
-        static string Hm(int m) => $"{m / 60:00}:{m % 60:00}";
+        void LateMoved() => Dispatcher.BeginInvoke(() => { app.Auto.Update(); Refresh(); });   // auto brightness follows these times
         static bool ParseTime(string t, Action<int> set)
         {
-            if (!TimeSpan.TryParse(t.Trim(), out var ts) || ts < TimeSpan.Zero || ts >= TimeSpan.FromDays(1)) return false;
-            set((int)ts.TotalMinutes); return true;
+            if (!TryClock(t, out int m)) return false;
+            set(m); return true;
         }
 
         var times = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
         times.Children.Add(Text("Late from", 12, "Dim"));
-        times.Children.Add(Box(Hm(s.BedtimeMin), 52, "Bedtime", t => ParseTime(t, v => s.BedtimeMin = v)));
+        times.Children.Add(Box(ClockText(s.BedtimeMin), 70, "Bedtime", t => ParseTime(t, v => { if (v != s.BedtimeMin) { s.BedtimeMin = v; LateMoved(); } }), () => ClockText(s.BedtimeMin)));
         times.Children.Add(Text("to", 12, "Dim"));
-        times.Children.Add(Box(Hm(s.WakeMin), 52, "Wake time", t => ParseTime(t, v => s.WakeMin = v)));
+        times.Children.Add(Box(ClockText(s.WakeMin), 70, "Wake time", t => ParseTime(t, v => { if (v != s.WakeMin) { s.WakeMin = v; LateMoved(); } }), () => ClockText(s.WakeMin)));
         foreach (var c in times.Children.OfType<TextBlock>()) c.VerticalAlignment = VerticalAlignment.Center;
         block.Children.Add(times);
 
-        var loc = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-        var lt = Text("Location", 12, "Dim"); lt.VerticalAlignment = VerticalAlignment.Center;
-        loc.Children.Add(lt);
-        string LocHint() => (s.ZipNear != "" ? $"Not listed, using nearby {s.ZipNear}" : s.Zip == "" && s.Latitude != null ? "Using this PC's location" : "ZIP code") + " · stays on this PC";
-        var hint = Text(LocHint(), 11, "Dim"); hint.ToolTip = "Looked up in a list inside the app and only used for sunrise and sunset. It's never sent anywhere."; hint.VerticalAlignment = VerticalAlignment.Center;
-        loc.Children.Add(Box(s.Zip, 60, "ZIP code", t =>
-        {
-            if (t.Trim() == s.Zip) return true;   // also runs when the box only loses focus
-            if (!ZipCodes.TryFind(t, out var zip, out var a, out var o, out var near)) return false;
-            bool first = s.Latitude == null;
-            s.Zip = zip; s.ZipNear = near; s.Latitude = a; s.Longitude = o;
-            Dispatcher.BeginInvoke(() => { hint.Text = LocHint(); app.Auto.Update(); app.Theme.Repair(); if (first) Rebuild(); });
-            return true;
-        }));
-        loc.Children.Add(hint);
+        var loc = LineWith(s.Latitude == null ? "No location yet" : s.Zip != "" ? $"Sun times for {s.Zip}" : "Sun times for this PC's location",
+            s.Latitude == null ? "Set it" : "Change", "Change location", "Opens the location in Settings", () => ShowLocation());
+        loc.Margin = new Thickness(0, 8, 0, 0);
         block.Children.Add(loc);
         return block;
     }
@@ -1701,20 +1970,25 @@ sealed class Flyout : Window
         void Note(string t) { var x = Text(t, 11, "Dim"); x.TextWrapping = TextWrapping.Wrap; x.Margin = new Thickness(0, 0, 0, 6); p.Children.Add(x); }
         if (own.Count > 0) Note("The monitor's own settings, not the graphics card's.");
         foreach (var w in own) p.Children.Add(PictureBlock(w));
-        foreach (var w in ws.Except(own)) Note($"{w.Name}: no contrast or color controls.");
+        foreach (var w in ws.Except(own))
+            Note(Ddc.IsLaptop(w.Key) ? $"{w.Name}: built-in screens only have brightness."
+                : $"{w.Name} isn't answering, so the app can only darken its picture. Look for DDC/CI in the monitor's own menu and turn it on. If it isn't there, the monitor may not support it, or a dock or adapter may be blocking it.");
         return p;
     }
 
     FrameworkElement PictureBlock(MonitorWorker w)
     {
         var title = Text(w.Name, 12, "Dim"); title.FontWeight = FontWeights.SemiBold; title.VerticalAlignment = VerticalAlignment.Center;
-        var revert = Chip("Revert"); revert.FontSize = 11; revert.Padding = new Thickness(8, 1, 8, 2); revert.Margin = new Thickness(0);
-        revert.ToolTip = "Back to how this monitor was when Brightness Panel started";
-        revert.Visibility = Visibility.Hidden;
-        revert.Click += (_, _) => w.RevertPicture();
-        reverts[w.Key] = revert;
-        DockPanel.SetDock(revert, Dock.Right);
-        var block = new StackPanel { Margin = new Thickness(0, 2, 0, 8), Children = { new DockPanel { Margin = new Thickness(0, 0, 0, 2), Children = { revert, title } } } };
+        title.Margin = new Thickness(0, 0, 0, 2);
+        var restore = Chip("Restore original"); restore.FontSize = 12; restore.Padding = new Thickness(10, 3, 10, 3); restore.Margin = new Thickness(8, 0, 0, 0); restore.VerticalAlignment = VerticalAlignment.Center;
+        restore.ToolTip = "Contrast and color go back to how this monitor was when Brightness Panel first saw it";
+        restore.Click += (_, _) => w.RestoreOriginal();
+        System.Windows.Automation.AutomationProperties.SetName(restore, $"{w.Name} restore original");
+        var about = Text("", 11, "Dim"); about.TextWrapping = TextWrapping.Wrap; about.VerticalAlignment = VerticalAlignment.Center;
+        var locked = Text("This monitor only lets red, green and blue change in Custom.", 11, "Dim"); locked.TextWrapping = TextWrapping.Wrap; locked.Margin = new Thickness(0, 2, 0, 2); locked.Visibility = Visibility.Collapsed;
+        reverts[w.Key] = (restore, about, locked);
+        DockPanel.SetDock(restore, Dock.Right);
+        var block = new StackPanel { Margin = new Thickness(0, 2, 0, 12), Children = { title } };
 
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
@@ -1760,6 +2034,8 @@ sealed class Flyout : Window
             block.Children.Add(wrap);
         }
         block.Children.Add(grid);
+        block.Children.Add(locked);
+        block.Children.Add(new DockPanel { Margin = new Thickness(0, 6, 0, 0), Children = { restore, about } });
         return block;
     }
 
@@ -1828,7 +2104,7 @@ sealed class Flyout : Window
         // Text on the accent: whichever of black/white reads better.
         double lum = (.299 * accent.R + .587 * accent.G + .114 * accent.B) / 255;
         app.Resources["OnAccent"] = new SolidColorBrush(lum > .6 ? Color.FromRgb(0x1B, 0x1B, 0x1F) : Colors.White);
-        SetResourceReference(BackgroundProperty, "Bg");
+        if (!ownCorners) SetResourceReference(BackgroundProperty, "Bg");
         bool changed = lightTheme != null && lightTheme != light;
         lightTheme = light;
         return changed;
@@ -1843,7 +2119,7 @@ sealed class Flyout : Window
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
         {
-            dc.DrawRectangle(Background, null, new Rect(0, 0, w, h));
+            dc.DrawRectangle(Res("Bg"), null, new Rect(0, 0, w, h));
             dc.DrawRectangle(new VisualBrush(body) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,
                 new Rect(body.Margin.Left, top + body.Margin.Top, body.ActualWidth, body.ActualHeight));
             if (top > 0) dc.DrawRectangle(new VisualBrush(pin) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null,

@@ -4,8 +4,8 @@ using Microsoft.Win32;
 
 namespace Brightness;
 
-/// <summary>Raw DDC/CI access. Deliberately never requests the capabilities string:
-/// the MSI MAG274QRF-QD never answers that, but handles brightness (VCP 0x10) fine.</summary>
+/// <summary>Raw DDC/CI access. Nothing here depends on the capabilities string: the MSI MAG274QRF-QD never answers
+/// that, but handles brightness (VCP 0x10) fine. It's only asked for to find a monitor's color presets.</summary>
 static class Ddc
 {
     public const byte Luminance = 0x10, Contrast = 0x12;
@@ -88,7 +88,43 @@ static class Ddc
         if (!GetVCPFeatureAndVCPFeatureReply(Real(h), code, out _, out var c, out var m)) { LastError = Marshal.GetLastWin32Error(); return false; }
         if (m == 0) { LastError = 0; return false; }
         cur = (int)c; max = (int)m;
+        if (code == 0x14 && fakePresets != null && fakePresets.TryGetValue(cur, out var other)) cur = other;
         return true;
+    }
+
+    // For testing: BRIGHTNESS_FAKE_PRESETS=8:4,6:5 reports color preset 8 as 4 and 6 as 5, like the MSI does.
+    static readonly Dictionary<int, int>? fakePresets = Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_PRESETS") is { Length: > 0 } fp
+        ? fp.Split(',').Select(x => x.Split(':')).ToDictionary(x => int.Parse(x[0]), x => int.Parse(x[1])) : null;
+
+    /// <summary>What the monitor says it supports, or null if it doesn't say. Takes a second or more.</summary>
+    public static string? Capabilities(string key, IntPtr h)
+    {
+        if (Faulted(key) || ReadFaulted(key) || h == LaptopHandle) return null;
+        if (!GetCapabilitiesStringLength(Real(h), out var n) || n is 0 or > 65536) { LastError = Marshal.GetLastWin32Error(); return null; }
+        var b = new byte[n];
+        if (!CapabilitiesRequestAndCapabilitiesReply(Real(h), b, n)) { LastError = Marshal.GetLastWin32Error(); return null; }
+        return Encoding.ASCII.GetString(b).TrimEnd('\0');
+    }
+
+    /// <summary>The values a capabilities string lists for one control: "vcp(10 12 14(01 05 0B) 16)" has 1, 5 and 11 for 0x14.</summary>
+    public static List<int> Values(string caps, byte code)
+    {
+        var list = new List<int>();
+        int at = caps.IndexOf("vcp(", StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return list;
+        int depth = 1; bool ours = false; string word = "", last = "";   // last: the code a bracket belongs to, even with a space between
+        for (int i = at + 4; i < caps.Length && depth > 0; i++)
+        {
+            char c = caps[i];
+            if (char.IsAsciiHexDigit(c)) { word += c; continue; }
+            // Some leave out the spaces, so a run of digits is read two at a time.
+            if (depth == 2 && ours) for (int k = 0; k + 2 <= word.Length; k += 2) list.Add(Convert.ToInt32(word.Substring(k, 2), 16));
+            if (word != "" || !char.IsWhiteSpace(c)) last = word != "" ? word : c == '(' ? last : "";
+            if (c == '(') { if (depth == 1) ours = last.Length >= 2 && Convert.ToInt32(last[^2..], 16) == code; depth++; last = ""; }
+            else if (c == ')') { depth--; if (depth == 1) ours = false; }
+            word = "";
+        }
+        return list;
     }
 
     public static bool Write(string key, IntPtr h, int value, byte code = Luminance)
@@ -152,5 +188,7 @@ static class Ddc
     [DllImport("dxva2", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr h, uint n, [Out] PHYSICAL_MONITOR[] arr);
     [DllImport("dxva2")] static extern bool DestroyPhysicalMonitor(IntPtr h);
     [DllImport("dxva2", SetLastError = true)] static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr h, byte code, out uint type, out uint cur, out uint max);
+    [DllImport("dxva2", SetLastError = true)] static extern bool GetCapabilitiesStringLength(IntPtr h, out uint n);
+    [DllImport("dxva2", SetLastError = true)] static extern bool CapabilitiesRequestAndCapabilitiesReply(IntPtr h, [Out] byte[] text, uint n);
     [DllImport("dxva2", SetLastError = true)] static extern bool SetVCPFeature(IntPtr h, byte code, uint value);
 }

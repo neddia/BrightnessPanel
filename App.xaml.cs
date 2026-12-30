@@ -126,9 +126,20 @@ public partial class App : Application
             var nw = new MonitorWorker(f.Key, f.Name, Settings.LastValues.TryGetValue(f.Key, out var last) ? last : MonitorWorker.Unknown,
                 !Settings.NoSave && Settings.ContrastBackup.TryGetValue(f.Key, out var cb) ? cb : null,
                 Settings.LastPicture.TryGetValue(f.Key, out var lp) ? lp.ToDictionary(x => Convert.ToByte(x.Key, 16), x => x.Value) : null,
-                Settings.Answered.Contains(f.Key));
+                Settings.Answered.Contains(f.Key),
+                Settings.Originals.TryGetValue(f.Key, out var first1) ? first1.Values.ToDictionary(x => Convert.ToByte(x.Key, 16), x => x.Value) : null,
+                Settings.Monitors.GetValueOrDefault(f.Key));
+            nw.Learned += m => Dispatcher.BeginInvoke(() => { Settings.Monitors[m.Key] = m.Knowledge; Settings.Save(); flyout.Refresh(); });
+            nw.OriginalRead += m => Dispatcher.BeginInvoke(() =>
+            {
+                if (!Settings.Originals.TryGetValue(m.Key, out var o)) Settings.Originals[m.Key] = o = new() { Saved = DateTime.Now };
+                o.Values = m.Original.ToDictionary(x => x.Key.ToString("X2"), x => x.Value);   // it started from the saved ones, so nothing is lost
+                Settings.Save();
+                Log.Write($"{m.Key}: original settings noted: " + string.Join(" ", o.Values.Select(x => $"{x.Key}={x.Value}")));
+                flyout.UpdateRow(m);
+            });
             nw.Answered += m => Dispatcher.BeginInvoke(() => { if (!Settings.Answered.Contains(m.Key)) { Settings.Answered.Add(m.Key); QueueSave(); } });
-            nw.ControlChanged += m => Dispatcher.BeginInvoke(() => { Dimmer.Apply(m); Night.Update(force: true); flyout.Rebuild(); });
+            nw.ControlChanged += m => Dispatcher.BeginInvoke(() => { Dimmer.Apply(m); Night.Update(force: true); flyout.Refresh(); });
             nw.ContrastBaseChanged += (m, v) => Dispatcher.Invoke(() =>
             {
                 if (v is int x) Settings.ContrastBackup[m.Key] = x; else Settings.ContrastBackup.Remove(m.Key);
@@ -140,7 +151,7 @@ public partial class App : Application
             nw.ReadPicture();   // needed for saving presets, even with the section closed
         }
         foreach (var w in Workers.Values) if (found.All(f => f.Key != w.Key)) { changed |= w.State != MonState.Missing; w.Refresh(false); }
-        flyout.Rebuild();
+        flyout.Refresh();
         // Setting colors waits while the monitors are being read, so just opening the panel leaves it to the timers.
         Dimmer.ReapplyAll(recheck: changed);
         if (changed) Night.Update(force: true);
@@ -237,6 +248,8 @@ public partial class App : Application
     static string StartupLink => Path.Combine(LinkFolder(Environment.SpecialFolder.Startup), "Brightness.lnk");
     internal static readonly bool FakeNewPc = Environment.GetEnvironmentVariable("BRIGHTNESS_FAKE_NO_LOCATION") == "1";   // for testing
     internal static bool StartsWithWindows() => File.Exists(StartupLink);
+
+    internal static bool Windows11 => Environment.OSVersion.Version.Build >= 22000;
 
     internal static void MakeStartupLink() => MakeLink(StartupLink, "--background");
 

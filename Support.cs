@@ -24,8 +24,28 @@ sealed class GammaBackup
     public ushort[] Written { get; set; } = Array.Empty<ushort>();
 }
 
+/// <summary>How a monitor was the first time the app saw it. VCP code (hex) to value; brightness ("10") in percent.</summary>
+sealed class MonitorOriginal
+{
+    public DateTime Saved { get; set; }
+    public Dictionary<string, int> Values { get; set; } = new();
+}
+
+/// <summary>What the app found out about a monitor by itself.</summary>
+sealed class MonitorLearned
+{
+    /// <summary>The monitor's own list of what it supports.</summary>
+    public string? Capabilities { get; set; }
+    /// <summary>Red, green and blue only work in its custom color preset.</summary>
+    public bool ColorLocked { get; set; }
+    /// <summary>Color presets that read back as another number than was written.</summary>
+    public Dictionary<string, int> PresetReads { get; set; } = new();
+}
+
 sealed class Settings
 {
+    public Dictionary<string, MonitorLearned> Monitors { get; set; } = new();
+    public Dictionary<string, MonitorOriginal> Originals { get; set; } = new();
     public List<Preset> Presets { get; set; } = new();
     /// <summary>The preset that's switched on, if any. It holds until it's switched off.</summary>
     public string? ActivePreset { get; set; }
@@ -61,6 +81,8 @@ sealed class Settings
     public bool StartAsked { get; set; }
     /// <summary>The "add to the Start menu?" question was answered.</summary>
     public bool MenuAsked { get; set; }
+    /// <summary>Which version of these settings the file was last brought up to.</summary>
+    public int SettingsVersion { get; set; }
     /// <summary>Look for a new version when the app starts and once a day.</summary>
     public bool UpdateCheck { get; set; } = true;
     public bool AutoOn { get; set; }
@@ -79,11 +101,13 @@ sealed class Settings
     public bool ThemeOn { get; set; }
     public bool ThemeOpen { get; set; }
     public bool ThemeImported { get; set; }
-    public bool ThemeAccent { get; set; }
+    /// <summary>Switch Windows between light and dark mode. Off = the theme only does the pieces below.</summary>
+    public bool ThemeMode { get; set; } = true;
+    public bool ThemeAccent { get; set; } = true;
     public bool ThemeWallpaper { get; set; } = true;
     public bool ThemePointer { get; set; }
     public string AccentDay { get; set; } = "#0078D4";
-    public string AccentNight { get; set; } = "#0078D4";
+    public string AccentNight { get; set; } = "#E81123";
     /// <summary>Get a new day and night wallpaper every day instead of using WallDay/WallNight.</summary>
     public bool WallDaily { get; set; } = true;
     /// <summary>With WallDaily: photos and paintings from online instead of ones generated here.</summary>
@@ -116,6 +140,12 @@ sealed class Settings
             try { File.Copy(FilePath, Path.Combine(Dir, "settings.bad.json"), true); } catch { }
         }
         s.FillGaps();
+        if (s.SettingsVersion < 2)
+        {
+            // Night used to start out blue, like day. Red now, unless the colors were changed or are in use.
+            if (!(s.ThemeOn && s.ThemeAccent) && s.AccentDay == "#0078D4" && s.AccentNight == "#0078D4") s.AccentNight = "#E81123";
+            s.SettingsVersion = 2;
+        }
         if (s.NightGpu is { } gpu)
         {
             s.NightMonitor = s.LastValues.Keys.Where(k => !gpu.Contains(k)).ToList();
@@ -131,6 +161,9 @@ sealed class Settings
     {
         Presets ??= new(); LastValues ??= new(); ContrastBackup ??= new(); Gamma ??= new(); LastPicture ??= new(); NightMonitor ??= new();
         Answered ??= new(); AutoLate ??= new(); AutoDay ??= new(); AutoNight ??= new();
+        Originals ??= new(); Monitors ??= new();
+        foreach (var k in Monitors.Where(o => o.Value?.PresetReads == null).Select(o => o.Key).ToList()) Monitors.Remove(k);
+        foreach (var k in Originals.Where(o => o.Value?.Values == null).Select(o => o.Key).ToList()) Originals.Remove(k);
         Presets.RemoveAll(p => p == null);
         foreach (var p in Presets) { p.Name ??= ""; p.Values ??= new(); p.Picture ??= new(); }
     }

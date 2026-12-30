@@ -80,11 +80,13 @@ sealed class AutoBrightness
     public int LateOf(string key) => S.AutoLate.TryGetValue(key, out var v) ? v : (int)Math.Round(EveningOf(key) * .6);
 
     /// <summary>The brightness a monitor should have at a local time.</summary>
-    public int Value(string key, DateTime local)
+    public int Value(string key, DateTime local) => Value(key, Level(local), LateAmount(local));
+
+    /// <summary>The same, for a Level and LateAmount that are already known.</summary>
+    public int Value(string key, double level, double l)
     {
         int day = DayOf(key), evening = EveningOf(key), late = LateOf(key);
-        double v = evening + (day - evening) * Level(local);
-        double l = LateAmount(local);
+        double v = evening + (day - evening) * level;
         if (l > 0) v += (Math.Min(late, v) - v) * l;   // Late only ever dims
         return (int)Math.Round(v);
     }

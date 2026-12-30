@@ -17,15 +17,15 @@ If you want it darker than the monitor can go, keep sliding left. Below 0 it low
 - **Brightness:** each monitor on its own, or all of them together.
 - **Auto brightness:** bright by day, dimmer in the evening, following the sun where you live.
 - **Night color:** warmer colors after sunset.
-- **Day/night theme:** switches light and dark mode, and your accent color, wallpaper and mouse pointer if you like.
+- **Day/night theme:** switches light and dark mode, accent color, wallpaper and mouse pointer. Each has its own switch, so you can use just the wallpapers.
 - **Presets:** one click to switch on, another to go back to how things were.
-- **Contrast and color:** the monitor's own settings, without its menu.
+- **Contrast and color:** the monitor's own settings, without its menu. How each monitor was the first time the app saw it is saved, and **Restore original** goes back to that.
 
 ## A new wallpaper every day
 
 ![Generated wallpapers: four places by day, and the same places at night below](docs/wallpapers.jpg)
 
-With the day/night theme on, you get a new pair of wallpapers every day, sized for each monitor. They start out as photos and paintings from online. You can also use two pictures of your own.
+With the day/night theme on (or after you click **Use these wallpapers**), you get a new pair of wallpapers every day, sized for each monitor. They start out as photos and paintings from online. You can also use two pictures of your own.
 
 Or choose **Generated**, and the app paints them on your PC. Each day is a new place, light and blue by day, and the same place in the dark with no blue at night. In every picture one thing is impossible, and the rest of the world has had to live with it: a teapot the size of a hill with a town grown around it, a flock of top hats, a duck with stairs up its side. Often something is going on: it's being hauled by horses, raining from a cloud, crashing, chased by something else. Nobody drew these. The app makes them up from rules about what can be hollow, heavy, climbed or lived in, then finds a spot to look from where you can tell what it is. With more than one monitor, all of them are in the same place, and each has its own strange thing. The moon is in its real phase. Holidays have rules of their own: Christmas, Halloween, New Year, Valentine's Day, Easter, Independence Day and Thanksgiving bring their own things, colors and decorations, and on nights when a real meteor shower peaks you see it.
 
