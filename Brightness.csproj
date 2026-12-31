@@ -12,7 +12,7 @@
     <AssemblyName>BrightnessPanel</AssemblyName>
     <AssemblyTitle>Brightness Panel</AssemblyTitle>
     <Product>Brightness Panel</Product>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
